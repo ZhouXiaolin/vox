@@ -2,7 +2,7 @@
 // registry (github.com/bedirhangull/rex-plugin-registry, published as
 // registry.json) and of rexplugins.dev (every GitHub repository tagged
 // rex-plugin, published as index.json), with what Nex adds by id. SUPPORTED are those that use
-// only what Nex's `rex` API has (see nex-native's plugins/rex.lua): they
+// only what Nex's `rex` API has (see nex-native's plugins/rex.js): they
 // install, with their `fields` as a form (keys are the plugin's own
 // `setup` options). The others are listed, greyed, with what Nex lacks.
 
@@ -38,7 +38,7 @@ export interface RegistryPlugin {
 interface PluginOverride {
   name?: string;
   description?: string;
-  /** The plugin's Lua file, where the repository has no init.lua. */
+  /** The plugin's entry file, where the repository has no init.js. */
   entry?: string;
   /** Where Nex runs it, when that is narrower than the registry says. */
   platforms?: readonly string[];
@@ -357,7 +357,7 @@ export function parseDirectory(data: unknown): RegistryPlugin[] | null {
     if (!repository || NOT_PLUGINS.has(repository.toLowerCase())) continue;
     const name = typeof p.name === "string" && p.name ? p.name : repository.split("/")[1];
     out.push({
-      // Lua requires it as plugins.<id>, where a dot is a folder.
+      // require("plugins.<id>") needs a folder name in it.
       id: repository.split("/")[1].toLowerCase().replace(/[^a-z0-9_-]/g, "-"),
       name,
       description: typeof p.description === "string" ? p.description : "",

@@ -125,7 +125,7 @@ export const commands: Command[] = [
   { id: "app.dismissNotice", title: "Dismiss Notice", group: "App", mac: ["cmd+shift+."], palette: false, run: () => dismissNotices() },
   { id: "app.defaultShell", title: "Choose Default Shell...", group: "App", palette: true, page: true, keywords: "powershell pwsh nushell nu cmd wsl linux", enabled: () => shellChoices().length > 0, run: () => openPalette({ kind: "defaultShell" }) },
   { id: "app.changeShortcut", title: "Change Shortcut...", group: "App", palette: true, run: () => openSettings("shortcuts") },
-  { id: "app.reloadPlugins", title: "Reload Plugins", group: "App", palette: true, keywords: "rex lua init.lua", run: () => reloadPlugins() },
+  { id: "app.reloadPlugins", title: "Reload Plugins", group: "App", palette: true, keywords: "rex js init.js", run: () => reloadPlugins() },
   // Session
   { id: "session.new", title: "New Session", group: "Session", mac: ["cmd+shift+n"], other: ["ctrl+shift+n"], palette: true, run: () => A.newSession() },
   { id: "session.change", title: "Change Session...", group: "Session", mac: ["cmd+k"], other: ["ctrl+shift+k"], palette: true, page: true, keywords: "switch", run: () => overlay.set({ kind: "switcher" }) },

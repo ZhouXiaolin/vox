@@ -1,6 +1,6 @@
 // Settings ▸ Plugins: the Rex plugins installed, each with a switch and a
 // page for its options and shortcuts, and the ones to install with a press.
-// Nothing here needs a terminal or init.lua (which still works, as in Rex).
+// Nothing here needs a terminal or init.js (which still works, as in Rex).
 
 import { cleanup, computed, effect, openUrl, signal, untracked, View } from "nsh";
 import { agentsInstalled, setAgentIntegration } from "../state/agents";
@@ -251,7 +251,7 @@ export function PluginPage(props: { id: string }) {
     <View testID="page-plugin">
       {plugin() ? (
         <>
-          <Section footnote={plugin()!.byInit ? "init.lua loads this plugin and sets its options. Remove it there to manage it here." : undefined}>
+          <Section footnote={plugin()!.byInit ? "init.js loads this plugin and sets its options. Remove it there to manage it here." : undefined}>
             <Card>
               <Row first label={pluginName(props.id)} description={statusOf(plugin()!)} control={<PluginControls plugin={plugin()!} />} />
               {plugin()!.repository ? (

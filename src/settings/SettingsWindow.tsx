@@ -45,7 +45,7 @@ export const PAGES: PageDef[] = [
   { id: "status:blocked", title: "Blocked", icon: "bell", tone: "notifications", parent: "notifications" },
   { id: "status:error", title: "Error", icon: "bell", tone: "notifications", parent: "notifications" },
   { id: "status:done", title: "Done", icon: "bell", tone: "notifications", parent: "notifications" },
-  { id: "plugins", title: "Plugins", icon: "plug", tone: "plugins", keywords: "rex lua plugin marketplace actions extensions install diffdeck linear jira homemade" },
+  { id: "plugins", title: "Plugins", icon: "plug", tone: "plugins", keywords: "rex javascript js plugin marketplace actions extensions install diffdeck linear jira homemade" },
   { id: "remote-hosts", title: "Remote Hosts", icon: "globe", tone: "remote", keywords: "server servers host hosts remote pair pairing revoke unpair address" },
   { id: "developer", title: "Developer", icon: "hammer", tone: "developer", keywords: "diagnostics debug version fps performance frame rate" },
 ];

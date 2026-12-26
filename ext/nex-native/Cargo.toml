@@ -19,7 +19,8 @@ log = "0.4"
 flate2 = "1"
 url = "2"
 tar = { version = "0.4", default-features = false }
-mlua = { version = "0.11", features = ["lua51", "vendored", "serialize"] }
+rquickjs = { package = "quickjs-jit", version = "=0.15.3", features = ["macro"] }
+rquickjs-jit = { package = "quickjs-jit-runtime", version = "=0.15.3", features = ["compiler"] }
 
 [target.'cfg(target_vendor = "apple")'.dependencies]
 libc = "0.2"

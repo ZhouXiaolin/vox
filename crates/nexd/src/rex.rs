@@ -7,7 +7,7 @@
 //!
 //! ```text
 //! rex do <action> [key=value …]     run an action, print what it returns
-//! rex do <file.lua> [key=value …]   run a script (rex.args, timers, sleep)
+//! rex do <file.js> [key=value …]    run a script (rex.args, timers, sleep)
 //! rex do -e <code> [key=value …]
 //! rex window new [-s S] [LABEL] [-c DIR] [--shell SH] [--interactive] [--json] [-- CMD …]
 //! rex block close [BLOCK]
@@ -60,7 +60,7 @@ pub enum Print {
     /// The value as JSON (nothing for null) with ids as text, as Rex
     /// answers (`"block_id": "7"`): programs written for Rex read them so.
     Api,
-    /// `path: …` and whether init.lua exists.
+    /// `path: …` and whether init.js exists.
     ConfigCheck,
     Nothing,
 }
@@ -140,7 +140,7 @@ fn run(args: Vec<String>) -> Result<(), Fail> {
                 if answer["exists"] == true {
                     "ok"
                 } else {
-                    "no init.lua yet"
+                    "no init.js yet"
                 }
             );
         }
@@ -268,7 +268,7 @@ pub fn parse(
                 .map(|s| s.to_string())
                 .collect();
             let args = kv_args(&more)?;
-            let is_file = target.ends_with(".lua") || target.contains('/') || target.contains('\\');
+            let is_file = target.ends_with(".js") || target.contains('/') || target.contains('\\');
             if is_file {
                 let code = read(target).ok_or_else(|| (format!("could not read {target}"), 1))?;
                 return Ok(Ask {
@@ -587,7 +587,7 @@ mod tests {
     fn p(line: &str, block: Option<&str>) -> Result<Ask, Fail> {
         let args: Vec<String> = line.split_whitespace().map(str::to_owned).collect();
         parse(&args, block, &|path| {
-            (path == "s.lua").then(|| "return 1".to_owned())
+            (path == "s.js").then(|| "return 1".to_owned())
         })
     }
 
@@ -608,14 +608,14 @@ mod tests {
 
     #[test]
     fn do_runs_scripts_from_files_and_code() {
-        let a = p("do s.lua self=4", None).unwrap();
+        let a = p("do s.js self=4", None).unwrap();
         assert_eq!(a.request["script"], "return 1");
-        assert_eq!(a.request["chunk"], "@s.lua");
+        assert_eq!(a.request["chunk"], "@s.js");
         let a = p("do -e return self=4 --json", Some("2")).unwrap();
         assert_eq!(a.request["script"], "return");
         assert_eq!(a.request["args"]["self"], 4);
         assert_eq!(a.request["block_id"], 2);
-        assert_eq!(p("do missing.lua", None).unwrap_err().1, 1);
+        assert_eq!(p("do missing.js", None).unwrap_err().1, 1);
     }
 
     #[test]
@@ -678,7 +678,7 @@ mod tests {
         assert!(e.0.contains("does not support `layer"), "{e:?}");
         assert_eq!(p("do x", None).unwrap().print, Print::Api);
         assert_eq!(p("do clickup_list oops", None).unwrap_err().1, 2);
-        assert_eq!(p("do s.lua --all", None).unwrap().request["args"], json!({ "all": true }));
+        assert_eq!(p("do s.js --all", None).unwrap().request["args"], json!({ "all": true }));
     }
 
     #[test]

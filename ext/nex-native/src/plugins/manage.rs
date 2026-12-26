@@ -1,7 +1,7 @@
 //! Installing plugins and what Nex remembers about them: a plugin is a
 //! folder in `~/.config/nex/plugins/`, downloaded from its GitHub
 //! repository, and `~/.config/nex/plugins.json` says which ones Nex loads
-//! and with what options, so nobody has to write init.lua.
+//! and with what options, so nobody has to write init.js.
 
 use std::collections::BTreeMap;
 use std::io::Read;
@@ -10,7 +10,7 @@ use std::path::{Component, Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value as Json};
 
-/// A plugin archive unpacks to no more than this: plugins are a few Lua
+/// A plugin archive unpacks to no more than this: plugins are a few JavaScript
 /// files, and a broken or hostile archive must not fill the disk.
 const MAX_UNPACKED: u64 = 64 * 1024 * 1024;
 
@@ -51,7 +51,7 @@ fn write(dir: &Path, manifest: &Manifest) -> Result<(), String> {
         .map_err(|e| format!("plugins.json could not be saved: {e}"))
 }
 
-/// An id names a folder and a Lua module: nothing that could leave plugins/.
+/// An id names a folder and a JavaScript module: nothing that could leave plugins/.
 fn check_id(id: &str) -> Result<(), String> {
     let ok = !id.is_empty() && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
     if ok { Ok(()) } else { Err(format!("“{id}” is not a plugin's name")) }
@@ -62,7 +62,7 @@ pub struct Package<'a> {
     pub id: &'a str,
     /// `owner/repo`.
     pub repository: &'a str,
-    /// The Lua file that is the plugin when the repository has no init.lua.
+    /// The JavaScript file that is the plugin when the repository has no init.js.
     pub entry: Option<&'a str>,
     /// The repository as GitHub's .tar.gz.
     pub archive: &'a [u8],
@@ -109,9 +109,9 @@ pub fn install(dir: &Path, package: &Package) -> Result<(), String> {
     write(dir, &manifest)
 }
 
-/// Makes sure the folder has the init.lua that `require` looks for.
+/// Makes sure the folder has the init.js that `require` looks for.
 fn entry_file(folder: &Path, entry: Option<&str>) -> Result<(), String> {
-    let init = folder.join("init.lua");
+    let init = folder.join("init.js");
     if init.is_file() {
         return Ok(());
     }
@@ -123,7 +123,7 @@ fn entry_file(folder: &Path, entry: Option<&str>) -> Result<(), String> {
 /// `@BINDIR@`, which its install script fills in (rex-worktree): Nex fills
 /// it in with the folder the plugin will be in, and lets them run.
 fn own_programs(staged: &Path, target: &Path) -> Result<(), String> {
-    let init = staged.join("init.lua");
+    let init = staged.join("init.js");
     let Ok(code) = std::fs::read_to_string(&init) else {
         return Ok(());
     };
@@ -266,11 +266,11 @@ mod tests {
     #[test]
     fn fills_in_the_plugins_own_bin_folder() {
         let d = Dir::new("bindir");
-        let files = [("lua/init.lua", "local BINDIR = \"@BINDIR@\""), ("bin/rex-wt", "#!/bin/sh")];
-        install(&d.0, &package(&archive("aaa", &files), Some("lua/init.lua"))).unwrap();
+        let files = [("lib/init.js", "const BINDIR = \"@BINDIR@\""), ("bin/rex-wt", "#!/bin/sh")];
+        install(&d.0, &package(&archive("aaa", &files), Some("lib/init.js"))).unwrap();
         let folder = d.0.join("plugins/demo");
-        let code = std::fs::read_to_string(folder.join("init.lua")).unwrap();
-        assert_eq!(code, format!("local BINDIR = \"{}\"", folder.join("bin").to_string_lossy().replace('\\', "/")));
+        let code = std::fs::read_to_string(folder.join("init.js")).unwrap();
+        assert_eq!(code, format!("const BINDIR = \"{}\"", folder.join("bin").to_string_lossy().replace('\\', "/")));
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -281,7 +281,7 @@ mod tests {
     #[test]
     fn installs_updates_and_removes() {
         let d = Dir::new("install");
-        install(&d.0, &package(&archive("aaa", &[("init.lua", "return 1"), ("old.lua", "")]), None)).unwrap();
+        install(&d.0, &package(&archive("aaa", &[("init.js", "return 1"), ("old.js", "")]), None)).unwrap();
         let e = &read(&d.0).unwrap()["demo"];
         assert!(e.enabled);
         assert_eq!(e.commit.as_deref(), Some("aaa"));
@@ -289,14 +289,14 @@ mod tests {
         // An update keeps what the person chose, and drops files that went.
         set_enabled(&d.0, "demo", false).unwrap();
         set_options(&d.0, "demo", serde_json::from_str(r#"{"site":"x"}"#).unwrap()).unwrap();
-        install(&d.0, &package(&archive("bbb", &[("init.lua", "return 2")]), None)).unwrap();
+        install(&d.0, &package(&archive("bbb", &[("init.js", "return 2")]), None)).unwrap();
         let e = &read(&d.0).unwrap()["demo"];
         assert!(!e.enabled);
         assert_eq!(e.options["site"], "x");
         assert_eq!(e.commit.as_deref(), Some("bbb"));
         let folder = d.0.join("plugins/demo");
-        assert_eq!(std::fs::read_to_string(folder.join("init.lua")).unwrap(), "return 2");
-        assert!(!folder.join("old.lua").exists());
+        assert_eq!(std::fs::read_to_string(folder.join("init.js")).unwrap(), "return 2");
+        assert!(!folder.join("old.js").exists());
 
         remove(&d.0, "demo").unwrap();
         assert!(!folder.exists());
@@ -304,33 +304,33 @@ mod tests {
     }
 
     #[test]
-    fn a_single_file_plugin_becomes_init_lua() {
+    fn a_single_file_plugin_becomes_init_js() {
         let d = Dir::new("entry");
-        install(&d.0, &package(&archive("a", &[("demo.lua", "return 1")]), Some("demo.lua"))).unwrap();
-        assert!(d.0.join("plugins/demo/init.lua").is_file());
+        install(&d.0, &package(&archive("a", &[("demo.js", "return 1")]), Some("demo.js"))).unwrap();
+        assert!(d.0.join("plugins/demo/init.js").is_file());
     }
 
     #[test]
     fn a_bad_download_changes_nothing() {
         let d = Dir::new("bad");
-        install(&d.0, &package(&archive("a", &[("init.lua", "good")]), None)).unwrap();
-        for bad in [archive("b", &[("README.md", "")]), archive("b", &[("../../evil.lua", "x")]), b"<html>".to_vec()] {
+        install(&d.0, &package(&archive("a", &[("init.js", "good")]), None)).unwrap();
+        for bad in [archive("b", &[("README.md", "")]), archive("b", &[("../../evil.js", "x")]), b"<html>".to_vec()] {
             assert!(install(&d.0, &package(&bad, None)).is_err());
         }
-        assert_eq!(std::fs::read_to_string(d.0.join("plugins/demo/init.lua")).unwrap(), "good");
+        assert_eq!(std::fs::read_to_string(d.0.join("plugins/demo/init.js")).unwrap(), "good");
         assert_eq!(read(&d.0).unwrap()["demo"].commit.as_deref(), Some("a"));
-        assert!(!d.0.join("evil.lua").exists());
+        assert!(!d.0.join("evil.js").exists());
     }
 
     #[test]
     fn leaves_a_folder_put_there_by_hand() {
         let d = Dir::new("own");
         std::fs::create_dir_all(d.0.join("plugins/demo")).unwrap();
-        std::fs::write(d.0.join("plugins/demo/init.lua"), "mine").unwrap();
+        std::fs::write(d.0.join("plugins/demo/init.js"), "mine").unwrap();
         set_enabled(&d.0, "demo", true).unwrap();
-        assert!(install(&d.0, &package(&archive("a", &[("init.lua", "theirs")]), None)).is_err());
+        assert!(install(&d.0, &package(&archive("a", &[("init.js", "theirs")]), None)).is_err());
         assert!(remove(&d.0, "demo").is_err());
-        assert_eq!(std::fs::read_to_string(d.0.join("plugins/demo/init.lua")).unwrap(), "mine");
+        assert_eq!(std::fs::read_to_string(d.0.join("plugins/demo/init.js")).unwrap(), "mine");
     }
 
     #[test]

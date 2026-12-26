@@ -161,7 +161,7 @@ impl Nex {
         std::env::var("NEX_DEMO").ok().filter(|p| !p.is_empty())
     }
 
-    /// Loads the Rex plugins (`~/.config/nex/init.lua`, which requires
+    /// Loads the Rex plugins (`~/.config/nex/init.js`, which requires
     /// what's in `plugins/`) on a thread of their own, or reloads them, and
     /// calls `listener` with their events: `{ type: "state", configDir,
     /// init, plugins, actions, binds, errors }` after each load, `{ type:
@@ -202,14 +202,14 @@ impl Nex {
         })
     }
 
-    /// Loads the plugins again (after editing init.lua).
+    /// Loads the plugins again (after editing init.js).
     pub fn reload_plugins() {
         plugins::reload();
     }
 
     /// Downloads plugin `id` from the GitHub repository `repository`
     /// (`owner/repo`) and loads it, or updates it. `entry` is the plugin's
-    /// Lua file where the repository has no init.lua.
+    /// JavaScript file where the repository has no init.js.
     pub async fn install_plugin(id: String, repository: String, entry: Option<String>) -> Result<(), String> {
         let response = fetch(format!("https://codeload.github.com/{repository}/tar.gz/HEAD")).await.map_err(|e| format!("could not reach GitHub: {e}"))?;
         if !response.ok() {

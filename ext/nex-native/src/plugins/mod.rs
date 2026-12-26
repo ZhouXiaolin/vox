@@ -1,11 +1,11 @@
-//! Rex plugins: Lua 5.1 code that adds actions and keys, as in Rex
-//! (`~/.config/nex/init.lua`, which `require`s what's in
-//! `~/.config/nex/plugins/`). The code runs on a thread of its own, since
-//! the `rex` API blocks (a picker returns the choice); what only the app
-//! can do (pickers, windows, splits) goes to TSX as a host call and waits
-//! for its answer.
+//! Rex plugins: JavaScript (QuickJS with JIT, through rquickjs) code that
+//! adds actions and keys, as in Rex (`~/.config/nex/init.js`, which
+//! `require`s what's in `~/.config/nex/plugins/`). The code runs on a
+//! thread of its own, since the `rex` API blocks (a picker returns the
+//! choice); what only the app can do (pickers, windows, splits) goes to
+//! TSX as a host call and waits for its answer.
 //!
-//! The plugins installed in Settings need no init.lua: `manage` downloads
+//! The plugins installed in Settings need no init.js: `manage` downloads
 //! them and remembers their options, and they load after it.
 
 pub mod manage;
@@ -22,10 +22,15 @@ use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use futures_channel::mpsc::UnboundedSender;
-use mlua::{DeserializeOptions, Function, Lua, LuaOptions, LuaSerdeExt, SerializeOptions, StdLib, Table, Value};
-use serde_json::{Value as Json, json};
+use rquickjs::context::EvalOptions;
+use rquickjs::{
+    Array as JsArray, Context, Coerced, Ctx, Exception, Function as JsFunction, Object as JsObject,
+    String as JsString, Value as JsValue,
+};
+use rquickjs_jit::JitRuntime;
+use serde_json::{Map, Value as Json, json};
 
-const PRELUDE: &str = include_str!("rex.lua");
+const PRELUDE: &str = include_str!("rex.js");
 
 /// Messages to the plugin thread.
 enum Msg {
@@ -132,11 +137,11 @@ pub fn invoke(name: String, ctx: Json, args: Json) -> Result<Json, String> {
     rx.recv().unwrap_or_else(|_| Err("Nex's plugins are not running".into()))
 }
 
-/// Scripts (`rex do`) waiting for events, each with its own Lua.
+/// Scripts (`rex do`) waiting for events, each in its own VM.
 type Subscriber = mpsc::Sender<(String, Json, Json)>;
 static SUBSCRIBERS: Mutex<Vec<Subscriber>> = Mutex::new(Vec::new());
 
-/// Sends a Rex event to the `rex.on` handlers: init.lua's and running
+/// Sends a Rex event to the `rex.on` handlers: init.js's and running
 /// scripts'. `ctx` is `{ session_id, window_id, block_id }`.
 pub fn event(name: String, ctx: Json, data: Json) {
     SUBSCRIBERS
@@ -156,12 +161,13 @@ fn subscribe() -> mpsc::Receiver<(String, Json, Json)> {
     rx
 }
 
-/// Calls the Lua's `rex.on` handlers for an event. A handler's failure is
+/// Calls the JS `rex.on` handlers for an event. A handler's failure is
 /// logged; what comes back is a script's `rex.stop`.
-fn deliver(lua: &Lua, name: &str, ctx: &Json, data: &Json) -> mlua::Result<()> {
+fn deliver(ctx: &Ctx, name: &str, ev_ctx: &Json, data: &Json) -> rquickjs::Result<()> {
     use nex_core::rexid::ids_as_text;
-    let f: Function = lua.globals().get("__nex_event")?;
-    f.call::<()>((name, to_lua(lua, &ids_as_text(ctx.clone()))?, to_lua(lua, &ids_as_text(data.clone()))?))
+    let f: JsFunction = ctx.globals().get("__nex_event")?;
+    f.call::<_, JsValue>((name, json_to_js(ctx, &ids_as_text(ev_ctx.clone()))?, json_to_js(ctx, &ids_as_text(data.clone()))?))?;
+    Ok(())
 }
 
 /// `rex do` requests that arrive while the plugin thread is in `rex.exec`.
@@ -177,18 +183,20 @@ fn is_plugin_thread() -> bool {
     std::thread::current().name() == Some("nex-plugins")
 }
 
-/// Runs the `rex do` requests waiting in [`NESTED`] on this Lua.
-fn serve_nested(lua: &Lua) {
+/// Runs the `rex do` requests waiting in [`NESTED`] on this context.
+fn serve_nested(ctx: &Ctx) {
     let queue = std::mem::take(&mut NESTED.lock().unwrap().queue);
     for msg in queue {
-        if let Msg::Do { name, ctx, args, reply } = msg {
-            let _ = reply.send(do_action(lua, &name, &ctx, &args));
+        if let Msg::Do { name, ctx: ev_ctx, args, reply } = msg {
+            let _ = reply.send(do_action(ctx, &name, &ev_ctx, &args));
         }
     }
 }
 
-fn do_action(lua: &Lua, name: &str, ctx: &Json, args: &Json) -> Result<Json, String> {
-    call_action(lua, name, ctx, args).and_then(|v| from_lua(lua, v)).map_err(|e| message(&e))
+fn do_action(ctx: &Ctx, name: &str, ev_ctx: &Json, args: &Json) -> Result<Json, String> {
+    call_action(ctx, name, ev_ctx, args)
+        .and_then(|v| json_from_js(&v).map_err(|m| throw(ctx, m)))
+        .map_err(|e| js_error(ctx, e))
 }
 
 /// The app's answer to host call `id`: `{ value }` or `{ error }`.
@@ -198,32 +206,56 @@ pub fn reply(id: u64, answer: Json) {
     }
 }
 
-/// A Lua with the standard libraries, debug included: plugins tell which
-/// plugin registered an action from it, and Rex gives them all of Lua.
-fn new_lua() -> Lua {
-    // SAFETY: the debug library lets plugin code inspect the stack; it is
-    // the person's own code, as trusted as their shell config.
-    unsafe { Lua::unsafe_new_with(StdLib::ALL_SAFE | StdLib::DEBUG, LuaOptions::new()) }
+/// A QuickJS runtime with the JIT backend attached when the platform has
+/// one; the interpreter alone otherwise.
+fn new_runtime() -> JitRuntime {
+    match JitRuntime::builder().build() {
+        Ok(rt) => rt,
+        Err(e) => {
+            log::warn!("plugins: QuickJS JIT unavailable: {e}");
+            JitRuntime::builder().build_interpreter().expect("QuickJS runtime")
+        }
+    }
+}
+
+/// One plugin context's QuickJS runtime and context, dropped together in
+/// the right order (the JIT guard before the runtime it is attached to).
+struct Vm {
+    // Declared first so it is dropped first: the context must go before the
+    // runtime it uses.
+    ctx: Context,
+    _rt: JitRuntime,
+}
+
+impl Vm {
+    fn new() -> Self {
+        let rt = new_runtime();
+        let ctx = Context::full(&rt).expect("QuickJS context");
+        Self { ctx, _rt: rt }
+    }
 }
 
 fn thread_main(rx: mpsc::Receiver<Msg>) {
     loop {
-        let lua = new_lua();
-        let state = load(&lua);
+        let vm = Vm::new();
+        let state = load(&vm.ctx);
         emit(state);
         loop {
             match rx.recv() {
                 Ok(Msg::Run { name, ctx, args }) => {
-                    if let Err(e) = run_action(&lua, &name, &ctx, &args) {
-                        emit(json!({ "type": "error", "action": name, "message": message(&e) }));
+                    let err = vm.ctx.with(|cx| run_action(&cx, &name, &ctx, &args).err().map(|e| js_error(&cx, e)));
+                    if let Some(message) = err {
+                        emit(json!({ "type": "error", "action": name, "message": message }));
                     }
                 }
                 Ok(Msg::Do { name, ctx, args, reply }) => {
-                    let _ = reply.send(do_action(&lua, &name, &ctx, &args));
+                    let r = vm.ctx.with(|cx| do_action(&cx, &name, &ctx, &args));
+                    let _ = reply.send(r);
                 }
                 Ok(Msg::Event { name, ctx, data }) => {
-                    if let Err(e) = deliver(&lua, &name, &ctx, &data) {
-                        log::warn!("plugins: {name} handler: {}", message(&e));
+                    let err = vm.ctx.with(|cx| deliver(&cx, &name, &ctx, &data).err().map(|e| js_error(&cx, e)));
+                    if let Some(message) = err {
+                        log::warn!("plugins: {name} handler: {message}");
                     }
                 }
                 Ok(Msg::Reload) => break,
@@ -233,45 +265,137 @@ fn thread_main(rx: mpsc::Receiver<Msg>) {
     }
 }
 
-fn message(e: &mlua::Error) -> String {
-    match e {
-        mlua::Error::CallbackError { cause, .. } => message(cause),
-        // What the person reads: the message, not Lua's stack traceback.
-        mlua::Error::RuntimeError(m) => m.split("\nstack traceback:").next().unwrap_or(m).to_owned(),
-        e => e.to_string(),
+/// The message a person reads from a failed JS call: the exception's
+/// message, without QuickJS's stack trace.
+fn value_message(v: &JsValue) -> String {
+    if let Some(obj) = v.as_object() {
+        if let Some(ex) = Exception::from_object(obj.clone()) {
+            if let Some(m) = ex.message() {
+                return m;
+            }
+        }
+        if let Ok(Some(m)) = obj.get::<_, Option<Coerced<String>>>("message") {
+            return m.0;
+        }
+    }
+    if v.is_string() {
+        if let Ok(s) = v.as_string().expect("string").to_string() {
+            return s;
+        }
+    }
+    if v.is_undefined() || v.is_null() {
+        return String::new();
+    }
+    v.get::<Coerced<String>>().map(|s| s.0).unwrap_or_else(|_| format!("{v:?}"))
+}
+
+fn js_error(ctx: &Ctx, e: rquickjs::Error) -> String {
+    if e.is_exception() {
+        let v = ctx.catch();
+        value_message(&v)
+    } else {
+        e.to_string()
     }
 }
 
-fn ser() -> SerializeOptions {
-    SerializeOptions::new().serialize_none_to_null(false).serialize_unit_to_null(false)
+/// Throws `message` as a JS Error; use as `map_err(|m| throw(&ctx, m))`.
+fn throw(ctx: &Ctx, message: impl AsRef<str>) -> rquickjs::Error {
+    Exception::throw_message(ctx, message.as_ref())
 }
 
-fn de() -> DeserializeOptions {
-    DeserializeOptions::new().deny_unsupported_types(false).deny_recursive_tables(false)
+fn json_to_js<'js>(ctx: &Ctx<'js>, v: &Json) -> rquickjs::Result<JsValue<'js>> {
+    Ok(match v {
+        Json::Null => JsValue::new_null(ctx.clone()),
+        Json::Bool(b) => JsValue::new_bool(ctx.clone(), *b),
+        Json::Number(n) => {
+            if let Some(i) = n.as_i64() {
+                match i32::try_from(i) {
+                    Ok(i) => JsValue::new_int(ctx.clone(), i),
+                    Err(_) => JsValue::new_float(ctx.clone(), i as f64),
+                }
+            } else {
+                JsValue::new_float(ctx.clone(), n.as_f64().unwrap_or(0.0))
+            }
+        }
+        Json::String(s) => JsString::from_str(ctx.clone(), s)?.into_value(),
+        Json::Array(a) => {
+            let arr = JsArray::new(ctx.clone())?;
+            for (i, item) in a.iter().enumerate() {
+                arr.set(i, json_to_js(ctx, item)?)?;
+            }
+            arr.into_value()
+        }
+        Json::Object(o) => {
+            let obj = JsObject::new(ctx.clone())?;
+            for (k, item) in o {
+                obj.set(k.as_str(), json_to_js(ctx, item)?)?;
+            }
+            obj.into_value()
+        }
+    })
 }
 
-fn to_lua(lua: &Lua, v: &Json) -> mlua::Result<Value> {
-    lua.to_value_with(v, ser())
+fn json_from_js(v: &JsValue) -> Result<Json, String> {
+    if v.is_undefined() || v.is_null() {
+        return Ok(Json::Null);
+    }
+    if let Some(b) = v.as_bool() {
+        return Ok(Json::Bool(b));
+    }
+    if v.is_int() {
+        if let Some(i) = v.as_int() {
+            return Ok(Json::from(i));
+        }
+    }
+    if let Some(f) = v.as_number() {
+        return Ok(serde_json::Number::from_f64(f).map(Json::Number).unwrap_or(Json::Null));
+    }
+    if v.is_string() {
+        let s = v.as_string().ok_or("not a string")?.to_string().map_err(|e| e.to_string())?;
+        return Ok(Json::String(s));
+    }
+    if v.is_array() {
+        let arr = v.as_array().ok_or("not an array")?;
+        let mut out = Vec::with_capacity(arr.len());
+        for item in arr.iter::<JsValue>() {
+            let item = item.map_err(|e| e.to_string())?;
+            out.push(json_from_js(&item)?);
+        }
+        return Ok(Json::Array(out));
+    }
+    if v.is_function() {
+        return Err("cannot convert a function to JSON".into());
+    }
+    if v.is_object() {
+        let obj = v.as_object().ok_or("not an object")?;
+        let mut map = Map::new();
+        for key in obj.keys::<std::string::String>() {
+            let key = key.map_err(|e| e.to_string())?;
+            let val: JsValue = obj.get(&key).map_err(|e| e.to_string())?;
+            if val.is_undefined() {
+                continue;
+            }
+            map.insert(key, json_from_js(&val)?);
+        }
+        return Ok(Json::Object(map));
+    }
+    Ok(Json::Null)
 }
 
-fn from_lua(lua: &Lua, v: Value) -> mlua::Result<Json> {
-    lua.from_value_with(v, de())
-}
-
-fn run_action(lua: &Lua, name: &str, ctx: &Json, args: &Json) -> mlua::Result<()> {
-    call_action(lua, name, ctx, args).map(drop)
+fn run_action(ctx: &Ctx, name: &str, ev_ctx: &Json, args: &Json) -> rquickjs::Result<()> {
+    call_action(ctx, name, ev_ctx, args).map(drop)
 }
 
 /// Runs an action and gives back what it returned.
-fn call_action(lua: &Lua, name: &str, ctx: &Json, args: &Json) -> mlua::Result<Value> {
-    let run: Function = lua.globals().get("__nex_run")?;
-    let ctx = nex_core::rexid::ids_as_text(ctx.clone());
-    run.call::<Value>((name, to_lua(lua, &ctx)?, to_lua(lua, args)?))
+fn call_action<'js>(ctx: &Ctx<'js>, name: &str, ev_ctx: &Json, args: &Json) -> rquickjs::Result<JsValue<'js>> {
+    let run: JsFunction = ctx.globals().get("__nex_run")?;
+    let ev_ctx = nex_core::rexid::ids_as_text(ev_ctx.clone());
+    run.call::<_, JsValue>((name, json_to_js(ctx, &ev_ctx)?, json_to_js(ctx, args)?))
 }
 
-/// Sets up `rex`, runs init.lua, loads the plugins Nex manages and reports
+/// Sets up `rex`, runs init.js, loads the plugins Nex manages and reports
 /// what they registered.
-fn load(lua: &Lua) -> Json {
+fn load(context: &Context) -> Json {
     let dir = config_dir();
     // Rex plugins keep their files in Rex's config folder beside ours
     // (rex-routines locks `~/.config/rex/routines.json` with a mkdir), which
@@ -279,96 +403,102 @@ fn load(lua: &Lua) -> Json {
     if let Some(parent) = dir.parent() {
         let _ = std::fs::create_dir_all(parent.join("rex"));
     }
-    load_from(lua, &dir)
+    load_from(context, &dir)
 }
 
-fn load_from(lua: &Lua, dir: &std::path::Path) -> Json {
-    let init = dir.join("init.lua");
-    let mut errors: Vec<String> = Vec::new();
-    if let Err(e) = install(lua, dir) {
-        errors.push(message(&e));
-    } else if init.is_file() {
-        let loaded = std::fs::read_to_string(&init)
-            .map_err(mlua::Error::external)
-            .and_then(|code| lua.load(code).set_name(format!("@{}", init.display())).exec());
-        if let Err(e) = loaded {
-            errors.push(message(&e));
+fn load_from(context: &Context, dir: &std::path::Path) -> Json {
+    let init = dir.join("init.js");
+    context.with(|ctx| {
+        let mut errors: Vec<String> = Vec::new();
+        if let Err(e) = install(&ctx, dir) {
+            errors.push(js_error(&ctx, e));
+        } else if init.is_file() {
+            let loaded = std::fs::read_to_string(&init)
+                .map_err(|e| e.to_string())
+                .and_then(|code| {
+                    let path = init.to_string_lossy().replace('\\', "/");
+                    let eval: JsFunction = ctx.globals().get("__nex_eval_file").map_err(|e| js_error(&ctx, e))?;
+                    eval.call::<_, JsValue>((path, code)).map(|_| ()).map_err(|e| js_error(&ctx, e))
+                });
+            if let Err(e) = loaded {
+                errors.push(e);
+            }
         }
-    }
-    let manifest = manage::read(dir).unwrap_or_else(|e| {
-        errors.push(e);
-        Default::default()
-    });
-    let plugins: Vec<Json> = installed_plugins(dir)
-        .into_iter()
-        .map(|id| {
-            let entry = manifest.get(&id).cloned().unwrap_or_default();
-            // init.lua's own options win: loading it twice would undo them.
-            let by_init = is_loaded(lua, &id);
-            let error = (entry.enabled && !by_init).then(|| set_up(lua, dir, &id, &entry.options).err().map(|e| message(&e))).flatten();
-            json!({
-                "id": id,
-                "enabled": entry.enabled || by_init,
-                "byInit": by_init,
-                "options": entry.options,
-                "repository": entry.repository,
-                "commit": entry.commit,
-                "error": error,
+        let manifest = manage::read(dir).unwrap_or_else(|e| {
+            errors.push(e);
+            Default::default()
+        });
+        let plugins: Vec<Json> = installed_plugins(dir)
+            .into_iter()
+            .map(|id| {
+                let entry = manifest.get(&id).cloned().unwrap_or_default();
+                // init.js's own options win: loading it twice would undo them.
+                let by_init = is_loaded(&ctx, &id);
+                let error = (entry.enabled && !by_init)
+                    .then(|| set_up(&ctx, dir, &id, &entry.options).err().map(|e| js_error(&ctx, e)))
+                    .flatten();
+                json!({
+                    "id": id,
+                    "enabled": entry.enabled || by_init,
+                    "byInit": by_init,
+                    "options": entry.options,
+                    "repository": entry.repository,
+                    "commit": entry.commit,
+                    "error": error,
+                })
             })
+            .collect();
+        let state = state_of(&ctx);
+        json!({
+            "type": "state",
+            "configDir": dir.to_string_lossy(),
+            "init": init.is_file(),
+            "plugins": plugins,
+            "actions": state.get("actions").cloned().filter(Json::is_array).unwrap_or_else(|| json!([])),
+            "binds": state.get("binds").cloned().filter(Json::is_array).unwrap_or_else(|| json!([])),
+            "errors": errors,
         })
-        .collect();
-    let state = lua
-        .globals()
-        .get::<Function>("__nex_state")
-        .and_then(|f| f.call::<Value>(()))
-        .and_then(|v| from_lua(lua, v))
-        .unwrap_or_else(|_| json!({}));
-    json!({
-        "type": "state",
-        "configDir": dir.to_string_lossy(),
-        "init": init.is_file(),
-        "plugins": plugins,
-        "actions": state.get("actions").cloned().filter(Json::is_array).unwrap_or_else(|| json!([])),
-        "binds": state.get("binds").cloned().filter(Json::is_array).unwrap_or_else(|| json!([])),
-        "errors": errors,
     })
 }
 
-fn is_loaded(lua: &Lua, id: &str) -> bool {
-    let loaded = || lua.globals().get::<Table>("package")?.get::<Table>("loaded")?.get::<Value>(format!("plugins.{id}"));
-    loaded().is_ok_and(|v: Value| !v.is_nil())
-}
-
-/// `require("plugins.<id>").setup(options, ctx)`. A plugin laid out as
-/// Rex plugin managers expect keeps its modules in `lua/` (panes.rex's
-/// `require("panes.layout")`), so that folder goes on the path first;
-/// `ctx.dir` is the plugin's folder, as those managers pass it. Like
-/// theirs, the path is shared: two plugins' same-named modules collide.
-fn set_up(lua: &Lua, dir: &std::path::Path, id: &str, options: &serde_json::Map<String, Json>) -> mlua::Result<()> {
-    let folder = dir.join("plugins").join(id);
-    let modules = folder.join("lua");
-    if modules.is_dir() {
-        let package: Table = lua.globals().get("package")?;
-        let m = modules.to_string_lossy().replace('\\', "/");
-        let path: String = package.get("path")?;
-        let entry = format!("{m}/?.lua;{m}/?/init.lua;");
-        if !path.contains(&entry) {
-            package.set("path", format!("{entry}{path}"))?;
+fn state_of(ctx: &Ctx) -> Json {
+    let state = ctx
+        .globals()
+        .get::<_, JsFunction>("__nex_state")
+        .and_then(|f| f.call::<_, JsValue>(()))
+        .and_then(|v| json_from_js(&v).map_err(|m| throw(ctx, m)));
+    match state {
+        Ok(s) => s,
+        Err(e) => {
+            let m = js_error(ctx, e);
+            if !m.is_empty() {
+                log::warn!("plugins: state: {m}");
+            }
+            json!({})
         }
     }
-    let module: Value = lua.globals().get::<Function>("require")?.call(format!("plugins.{id}"))?;
-    if let Value::Table(t) = module {
-        if let Some(setup) = t.get::<Option<Function>>("setup")? {
-            let ctx = lua.create_table()?;
-            ctx.set("dir", folder.to_string_lossy().replace('\\', "/"))?;
-            ctx.set("id", id)?;
-            setup.call::<()>((to_lua(lua, &Json::Object(options.clone()))?, ctx))?;
-        }
-    }
-    Ok(())
 }
 
-/// What's in plugins/: directories and .lua files, by name.
+fn is_loaded(ctx: &Ctx, id: &str) -> bool {
+    match ctx.globals().get::<_, JsFunction>("__nex_loaded_plugin").and_then(|f| f.call::<_, bool>((id,))) {
+        Ok(v) => v,
+        Err(e) => {
+            let _ = js_error(ctx, e);
+            false
+        }
+    }
+}
+
+/// `require("plugins.<id>").setup(options, ctx)`. A plugin keeps its
+/// modules in its own folder and its `lib/` folder (on the require path
+/// first); `ctx.dir` is the plugin's folder, as Rex plugin managers pass it.
+fn set_up(ctx: &Ctx, dir: &std::path::Path, id: &str, options: &Map<String, Json>) -> rquickjs::Result<()> {
+    let f: JsFunction = ctx.globals().get("__nex_setup")?;
+    let root = dir.to_string_lossy().replace('\\', "/");
+    f.call::<_, JsValue>((id, root, json_to_js(ctx, &Json::Object(options.clone()))?)).map(|_| ())
+}
+
+/// What's in plugins/: directories and .js files, by name.
 fn installed_plugins(dir: &std::path::Path) -> Vec<String> {
     let mut names: Vec<String> = std::fs::read_dir(dir.join("plugins"))
         .into_iter()
@@ -383,7 +513,7 @@ fn installed_plugins(dir: &std::path::Path) -> Vec<String> {
             if path.is_dir() {
                 Some(name)
             } else {
-                name.strip_suffix(".lua").map(str::to_owned)
+                name.strip_suffix(".js").map(str::to_owned)
             }
         })
         .collect();
@@ -391,17 +521,86 @@ fn installed_plugins(dir: &std::path::Path) -> Vec<String> {
     names
 }
 
-fn install(lua: &Lua, dir: &std::path::Path) -> mlua::Result<()> {
-    // `require("plugins.diffdeck")` finds plugins/diffdeck/init.lua.
-    let package: Table = lua.globals().get("package")?;
-    let d = dir.to_string_lossy().replace('\\', "/");
-    let path: String = package.get("path")?;
-    package.set("path", format!("{d}/?.lua;{d}/?/init.lua;{path}"))?;
+#[rquickjs::function]
+fn nex_json_encode<'js>(cx: Ctx<'js>, value: JsValue<'js>) -> rquickjs::Result<String> {
+    let j = json_from_js(&value).map_err(|m| throw(&cx, m))?;
+    serde_json::to_string(&j).map_err(|e| throw(&cx, e.to_string()))
+}
 
-    let n = lua.create_table()?;
+#[rquickjs::function]
+fn nex_json_decode<'js>(cx: Ctx<'js>, text: Coerced<String>) -> rquickjs::Result<JsValue<'js>> {
+    let j: Json = serde_json::from_str(&text.0).map_err(|e| throw(&cx, e.to_string()))?;
+    json_to_js(&cx, &j)
+}
+
+#[rquickjs::function]
+fn nex_host<'js>(cx: Ctx<'js>, kind: Coerced<String>, params: JsValue<'js>) -> rquickjs::Result<JsValue<'js>> {
+    let params = json_from_js(&params).map_err(|m| throw(&cx, m))?;
+    let params = if params.is_null() { json!({}) } else { params };
+    let answer = nex_core::rexid::ids_as_text(host_call(&kind.0, params));
+    json_to_js(&cx, &answer)
+}
+
+#[rquickjs::function]
+fn nex_exec<'js>(cx: Ctx<'js>, argv: JsValue<'js>, opts: JsValue<'js>) -> rquickjs::Result<JsValue<'js>> {
+    let argv = json_from_js(&argv).map_err(|m| throw(&cx, m))?;
+    let opts = json_from_js(&opts).map_err(|m| throw(&cx, m))?;
+    let opts = if opts.is_null() { json!({}) } else { opts };
+    let r = if is_plugin_thread() {
+        NESTED.lock().unwrap().depth += 1;
+        let r = exec_polling(&argv, &opts, &mut || serve_nested(&cx));
+        NESTED.lock().unwrap().depth -= 1;
+        // One that came in as the wait ended.
+        serve_nested(&cx);
+        r
+    } else {
+        exec(&argv, &opts)
+    };
+    let r = r.map_err(|e| throw(&cx, e))?;
+    json_to_js(&cx, &r)
+}
+
+#[rquickjs::function]
+fn nex_invoke<'js>(
+    cx: Ctx<'js>,
+    name: Coerced<String>,
+    ev_ctx: JsValue<'js>,
+    args: JsValue<'js>,
+) -> rquickjs::Result<JsValue<'js>> {
+    let ev_ctx = json_from_js(&ev_ctx).map_err(|m| throw(&cx, m))?;
+    let args = json_from_js(&args).map_err(|m| throw(&cx, m))?;
+    let r = match invoke(name.0, ev_ctx, args) {
+        Ok(v) => json!({ "value": v }),
+        Err(e) => json!({ "error": e }),
+    };
+    json_to_js(&cx, &r)
+}
+
+#[rquickjs::function]
+fn nex_spawn<'js>(cx: Ctx<'js>, argv: JsValue<'js>, opts: JsValue<'js>) -> rquickjs::Result<bool> {
+    let argv = json_from_js(&argv).map_err(|m| throw(&cx, m))?;
+    let opts = json_from_js(&opts).map_err(|m| throw(&cx, m))?;
+    let opts = if opts.is_null() { json!({}) } else { opts };
+    spawn(&argv, &opts).map_err(|e| throw(&cx, e))?;
+    Ok(true)
+}
+
+#[rquickjs::function]
+fn nex_eval<'js>(cx: Ctx<'js>, code: Coerced<String>, filename: Coerced<String>) -> rquickjs::Result<JsValue<'js>> {
+    let mut options = EvalOptions::default();
+    options.global = true;
+    options.strict = false;
+    options.filename = Some(filename.0.clone().into());
+    cx.eval_with_options::<JsValue, _>(code.0, options)
+}
+
+fn install(ctx: &Ctx, dir: &std::path::Path) -> rquickjs::Result<()> {
+    let n = JsObject::new(ctx.clone())?;
+
     n.set(
         "log",
-        lua.create_function(|_, (level, text): (String, String)| {
+        JsFunction::new(ctx.clone(), |level: Coerced<String>, text: Coerced<String>| -> rquickjs::Result<()> {
+            let (level, text) = (level.0, text.0);
             match level.as_str() {
                 "error" => log::error!("plugin: {text}"),
                 "warn" => log::warn!("plugin: {text}"),
@@ -411,83 +610,142 @@ fn install(lua: &Lua, dir: &std::path::Path) -> mlua::Result<()> {
             Ok(())
         })?,
     )?;
-    n.set(
-        "json_encode",
-        lua.create_function(|lua, v: Value| {
-            let j = from_lua(lua, v)?;
-            serde_json::to_string(&j).map_err(mlua::Error::external)
-        })?,
-    )?;
-    n.set(
-        "json_decode",
-        lua.create_function(|lua, s: String| {
-            let j: Json = serde_json::from_str(&s).map_err(mlua::Error::external)?;
-            to_lua(lua, &j)
-        })?,
-    )?;
-    n.set(
-        "host",
-        lua.create_function(|lua, (kind, params): (String, Value)| {
-            let params = from_lua(lua, params)?;
-            let answer = nex_core::rexid::ids_as_text(host_call(&kind, params));
-            to_lua(lua, &answer)
-        })?,
-    )?;
-    n.set(
-        "exec",
-        lua.create_function(|lua, (argv, opts): (Value, Value)| {
-            let argv = from_lua(lua, argv)?;
-            let opts = from_lua(lua, opts)?;
-            let r = if is_plugin_thread() {
-                NESTED.lock().unwrap().depth += 1;
-                let r = exec_polling(&argv, &opts, &mut || serve_nested(lua));
-                NESTED.lock().unwrap().depth -= 1;
-                // One that came in as the wait ended.
-                serve_nested(lua);
-                r
-            } else {
-                exec(&argv, &opts)
-            };
-            to_lua(lua, &r.map_err(mlua::Error::RuntimeError)?)
-        })?,
-    )?;
+    // These take the call's `Ctx` as their first parameter, not a clone
+    // kept in the closure: a clone would keep the context alive in a cycle
+    // and the VM could never free it.
+    n.set("json_encode", js_nex_json_encode)?;
+    n.set("json_decode", js_nex_json_decode)?;
+    n.set("host", js_nex_host)?;
+    n.set("exec", js_nex_exec)?;
+    n.set("invoke", js_nex_invoke)?;
+    n.set("spawn", js_nex_spawn)?;
+    n.set("eval", js_nex_eval)?;
+
     n.set(
         "now",
-        lua.create_function(|_, ()| {
+        JsFunction::new(ctx.clone(), || -> f64 {
             static T0: OnceLock<Instant> = OnceLock::new();
-            Ok(T0.get_or_init(Instant::now).elapsed().as_secs_f64())
+            T0.get_or_init(Instant::now).elapsed().as_secs_f64()
         })?,
     )?;
+
+    n.set(
+        "env",
+        JsFunction::new(ctx.clone(), |name: Coerced<String>| -> Option<String> { std::env::var(name.0).ok() })?,
+    )?;
+
     n.set(
         "sleep",
-        lua.create_function(|_, secs: f64| {
+        JsFunction::new(ctx.clone(), |secs: f64| {
             if secs.is_finite() && secs > 0.0 {
                 std::thread::sleep(Duration::from_secs_f64(secs.min(86_400.0)));
             }
-            Ok(())
         })?,
     )?;
+
     n.set(
-        "invoke",
-        lua.create_function(|lua, (name, ctx, args): (String, Value, Value)| {
-            let (ctx, args) = (from_lua(lua, ctx)?, from_lua(lua, args)?);
-            let r = match invoke(name, ctx, args) {
-                Ok(v) => json!({ "value": v }),
-                Err(e) => json!({ "error": e }),
-            };
-            to_lua(lua, &r)
-        })?,
+        "read",
+        JsFunction::new(ctx.clone(), |path: Coerced<String>| -> Option<String> { std::fs::read_to_string(&path.0).ok() })?,
     )?;
+
     n.set(
-        "spawn",
-        lua.create_function(|lua, (argv, opts): (Value, Value)| {
-            let argv = from_lua(lua, argv)?;
-            let opts = from_lua(lua, opts)?;
-            spawn(&argv, &opts).map_err(mlua::Error::RuntimeError)
+        "write",
+        JsFunction::new(ctx.clone(), |cx: Ctx, path: Coerced<String>, text: Coerced<String>| -> rquickjs::Result<()> {
+            let p = std::path::Path::new(&path.0);
+            if let Some(parent) = p.parent() {
+                std::fs::create_dir_all(parent).map_err(|e| throw(&cx, format!("could not write {}: {e}", path.0)))?;
+            }
+            std::fs::write(p, text.0).map_err(|e| throw(&cx, format!("could not write {}: {e}", path.0)))
         })?,
     )?;
-    lua.globals().set("__nex", n)?;
-    lua.load(PRELUDE).set_name("@nex/rex.lua").exec()
+
+    n.set(
+        "append",
+        JsFunction::new(ctx.clone(), |cx: Ctx, path: Coerced<String>, text: Coerced<String>| -> rquickjs::Result<()> {
+            let p = std::path::Path::new(&path.0);
+            if let Some(parent) = p.parent() {
+                std::fs::create_dir_all(parent).map_err(|e| throw(&cx, format!("could not write {}: {e}", path.0)))?;
+            }
+            let mut f = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(p)
+                .map_err(|e| throw(&cx, format!("could not write {}: {e}", path.0)))?;
+            f.write_all(text.0.as_bytes()).map_err(|e| throw(&cx, format!("could not write {}: {e}", path.0)))
+        })?,
+    )?;
+
+    n.set(
+        "mkdir",
+        JsFunction::new(ctx.clone(), |cx: Ctx, path: Coerced<String>| -> rquickjs::Result<()> {
+            std::fs::create_dir_all(&path.0).map_err(|e| throw(&cx, format!("could not create {}: {e}", path.0)))
+        })?,
+    )?;
+
+    n.set(
+        "remove",
+        JsFunction::new(ctx.clone(), |cx: Ctx, path: Coerced<String>| -> rquickjs::Result<()> {
+            let p = std::path::Path::new(&path.0);
+            let r = if p.is_dir() { std::fs::remove_dir_all(p) } else { std::fs::remove_file(p) };
+            match r {
+                Ok(()) => Ok(()),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                Err(e) => Err(throw(&cx, format!("could not remove {}: {e}", path.0))),
+            }
+        })?,
+    )?;
+
+    n.set(
+        "rename",
+        JsFunction::new(ctx.clone(), |cx: Ctx, from: Coerced<String>, to: Coerced<String>| -> rquickjs::Result<()> {
+            if let Some(parent) = std::path::Path::new(&to.0).parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            std::fs::rename(&from.0, &to.0).map_err(|e| throw(&cx, format!("could not rename {}: {e}", from.0)))
+        })?,
+    )?;
+
+    n.set(
+        "list",
+        JsFunction::new(ctx.clone(), |path: Coerced<String>| -> Option<Vec<String>> {
+            let mut names: Vec<String> = std::fs::read_dir(&path.0)
+                .ok()?
+                .flatten()
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .collect();
+            names.sort();
+            Some(names)
+        })?,
+    )?;
+
+    n.set(
+        "exists",
+        JsFunction::new(ctx.clone(), |path: Coerced<String>| -> bool { std::path::Path::new(&path.0).exists() })?,
+    )?;
+
+    n.set(
+        "is_dir",
+        JsFunction::new(ctx.clone(), |path: Coerced<String>| -> bool { std::path::Path::new(&path.0).is_dir() })?,
+    )?;
+
+    n.set(
+        "mtime",
+        JsFunction::new(ctx.clone(), |path: Coerced<String>| -> Option<f64> {
+            let m = std::fs::metadata(&path.0).ok()?.modified().ok()?;
+            Some(m.duration_since(std::time::UNIX_EPOCH).ok()?.as_secs_f64())
+        })?,
+    )?;
+
+    let config = dir.to_string_lossy().replace('\\', "/");
+    n.set("config_dir", JsFunction::new(ctx.clone(), move || -> String { config.clone() })?)?;
+
+    ctx.globals().set("__nex", n)?;
+    let mut options = EvalOptions::default();
+    options.global = true;
+    options.strict = false;
+    options.filename = Some("nex/rex.js".into());
+    ctx.eval_with_options::<JsValue, _>(PRELUDE, options)?;
+    Ok(())
 }
 
 /// Asks the app and waits for its answer (a person may take a while to
@@ -626,31 +884,60 @@ fn exec_polling(argv: &Json, opts: &Json, poll: &mut dyn FnMut()) -> Result<Json
 mod tests {
     use super::*;
 
+    fn vm_with_rex() -> Vm {
+        let vm = Vm::new();
+        vm.ctx.with(|ctx| install(&ctx, std::path::Path::new("/nonexistent")).unwrap());
+        vm
+    }
+
+    /// Runs `code` as a function body and gives back what it returned.
+    fn run_js(vm: &Vm, code: &str) -> Result<Json, String> {
+        vm.ctx.with(|ctx| {
+            let wrapped = format!("(function() {{\n{code}\n}})()");
+            match ctx.eval::<JsValue, _>(wrapped) {
+                Ok(v) => json_from_js(&v),
+                Err(e) => Err(js_error(&ctx, e)),
+            }
+        })
+    }
+
+    fn run_js_bool(vm: &Vm, code: &str) -> bool {
+        match run_js(vm, code) {
+            Ok(Json::Bool(b)) => b,
+            other => panic!("expected a boolean, got {other:?}"),
+        }
+    }
+
     #[test]
     fn loads_managed_plugins_with_their_options() {
         let dir = std::env::temp_dir().join(format!("nex-plugins-load-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let plugin = |id: &str, code: &str| {
             std::fs::create_dir_all(dir.join("plugins").join(id)).unwrap();
-            std::fs::write(dir.join("plugins").join(id).join("init.lua"), code).unwrap();
+            std::fs::write(dir.join("plugins").join(id).join("init.js"), code).unwrap();
         };
-        let greet = |id: &str| format!(r#"return {{ setup = function(o) rex.action{{ name = "{id}", title = "Hi " .. (o.who or "?"), run = function() end }} end }}"#);
+        let greet = |id: &str| {
+            format!(
+                r#"module.exports = {{ setup(o) {{ rex.action({{ name: "{id}", title: "Hi " + (o.who || "?"), run() {{}} }}); }} }};"#
+            )
+        };
         for id in ["on", "off", "mine"] {
             plugin(id, &greet(id));
         }
-        plugin("broken", r#"error("no luck", 0)"#);
-        std::fs::write(dir.join("init.lua"), r#"require("plugins.mine").setup{ who = "init" }"#).unwrap();
+        plugin("broken", r#"throw new Error("no luck");"#);
+        std::fs::write(dir.join("init.js"), r#"require("plugins.mine").setup({ who: "init" });"#).unwrap();
         let options: serde_json::Map<String, Json> = serde_json::from_str(r#"{"who":"Nex"}"#).unwrap();
         for id in ["on", "mine", "broken"] {
             manage::set_options(&dir, id, options.clone()).unwrap();
             manage::set_enabled(&dir, id, true).unwrap();
         }
 
-        let s = load_from(&new_lua(), &dir);
+        let vm = Vm::new();
+        let s = load_from(&vm.ctx, &dir);
         let _ = std::fs::remove_dir_all(&dir);
         let titles: Vec<_> = s["actions"].as_array().unwrap().iter().map(|a| a["title"].as_str().unwrap()).collect();
         // One that fails doesn't keep the next from loading.
-        assert_eq!(titles, ["Hi init", "Hi Nex"]);
+        assert_eq!(titles, ["Hi init", "Hi Nex"], "{s}");
         let by = |id: &str| s["plugins"].as_array().unwrap().iter().find(|p| p["id"] == id).unwrap().clone();
         assert_eq!(by("broken")["error"], "no luck");
         assert_eq!(by("mine")["byInit"], true);
@@ -658,55 +945,52 @@ mod tests {
         assert_eq!(by("on")["error"], Json::Null);
     }
 
-    /// A plugin in the layout Rex plugin managers expect: its modules in
-    /// lua/ (panes.rex, rex-ghq), its folder as setup's ctx.dir
-    /// (java-dev-rex-plugins).
+    /// A plugin with its modules in lib/, its folder as setup's ctx.dir
+    /// and its id in ctx.id.
     #[test]
-    fn loads_plugins_with_a_lua_folder() {
+    fn loads_plugins_with_a_lib_folder() {
         let dir = std::env::temp_dir().join(format!("nex-plugins-layout-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let root = dir.join("plugins").join("panes-rex");
-        std::fs::create_dir_all(root.join("lua").join("panes")).unwrap();
-        std::fs::write(root.join("lua").join("panes").join("layout.lua"), r#"return { name = "layout" }"#).unwrap();
+        std::fs::create_dir_all(root.join("lib").join("panes")).unwrap();
+        std::fs::write(root.join("lib").join("panes").join("layout.js"), r#"module.exports = { name: "layout" };"#).unwrap();
         std::fs::write(
-            root.join("init.lua"),
-            r#"local Layout = require("panes.layout")
-               return { setup = function(o, ctx)
-                 local mine = ctx.dir:match("plugins/panes%-rex$") and ctx.id == "panes-rex"
-                 rex.action{ name = "p", title = Layout.name .. (mine and " here" or " lost"), run = function() end }
-               end }"#,
+            root.join("init.js"),
+            r#"const Layout = require("panes.layout");
+               module.exports = { setup(o, ctx) {
+                 const mine = /plugins\/panes-rex$/.test(ctx.dir) && ctx.id === "panes-rex";
+                 rex.action({ name: "p", title: Layout.name + (mine ? " here" : " lost"), run() {} });
+               } };"#,
         )
         .unwrap();
         manage::set_enabled(&dir, "panes-rex", true).unwrap();
 
-        let s = load_from(&new_lua(), &dir);
+        let vm = Vm::new();
+        let s = load_from(&vm.ctx, &dir);
         let _ = std::fs::remove_dir_all(&dir);
         let titles: Vec<_> = s["actions"].as_array().unwrap().iter().map(|a| a["title"].as_str().unwrap()).collect();
         assert_eq!(titles, ["layout here"], "{s}");
     }
 
-    fn lua_with_rex() -> Lua {
-        let lua = new_lua();
-        install(&lua, std::path::Path::new("/nonexistent")).unwrap();
-        lua
-    }
-
     #[test]
     fn registers_actions_and_binds_with_their_plugin() {
-        let lua = lua_with_rex();
-        lua.load(r#"rex.action{ name = "a", title = "Do A", run = function() end }
-                    rex.bind("alt+cmd+g", "a")
-                    rex.bind("ctrl+b", function() end)"#)
-            .set_name("@/home/x/.config/nex/plugins/diffdeck/init.lua")
-            .exec()
+        let vm = vm_with_rex();
+        vm.ctx.with(|ctx| {
+            let eval: JsFunction = ctx.globals().get("__nex_eval_file").unwrap();
+            eval.call::<_, JsValue>((
+                "/home/x/.config/nex/plugins/diffdeck/init.js",
+                r#"rex.action({ name: "a", title: "Do A", run() {} });
+                   rex.bind("alt+cmd+g", "a");
+                   rex.bind("ctrl+b", function() {});"#,
+            ))
             .unwrap();
-        let f: Function = lua.globals().get("__nex_state").unwrap();
-        let s = from_lua(&lua, f.call::<Value>(()).unwrap()).unwrap();
-        assert_eq!(s["actions"][0]["name"], "a");
-        assert_eq!(s["actions"][0]["plugin"], "diffdeck");
-        assert_eq!(s["actions"][1]["hidden"], true);
-        assert_eq!(s["binds"][0]["key"], "alt+cmd+g");
-        assert_eq!(s["binds"][1]["action"], "__bind1");
+        });
+        let state = vm.ctx.with(|ctx| state_of(&ctx));
+        assert_eq!(state["actions"][0]["name"], "a");
+        assert_eq!(state["actions"][0]["plugin"], "diffdeck");
+        assert_eq!(state["actions"][1]["hidden"], true);
+        assert_eq!(state["binds"][0]["key"], "alt+cmd+g");
+        assert_eq!(state["binds"][1]["action"], "__bind1");
     }
 
     #[test]
@@ -719,78 +1003,94 @@ mod tests {
     }
 
     #[test]
-    fn json_round_trips_and_nil_is_absent() {
-        let lua = lua_with_rex();
-        let ok: bool = lua
-            .load(r#"local t = rex.json.decode('{"a":1,"b":null,"c":[1,2]}')
-                     return t.a == 1 and t.b == nil and #t.c == 2 and rex.json.encode({x=true}) == '{"x":true}'"#)
-            .eval()
-            .unwrap();
-        assert!(ok);
+    fn json_round_trips_and_undefined_is_absent() {
+        let vm = vm_with_rex();
+        assert!(run_js_bool(
+            &vm,
+            r#"const t = rex.json.decode('{"a":1,"b":null,"c":[1,2]}');
+               return t.a === 1 && t.b === null && t.c.length === 2
+                 && rex.json.encode({ x: true, gone: undefined }) === '{"x":true}';"#
+        ));
     }
 
     #[cfg(unix)]
     #[test]
     fn exec_reports_output_stdin_and_timeout() {
-        let lua = lua_with_rex();
-        let ok: bool = lua
-            .load(r#"local r = rex.exec({ "cat" }, { stdin = "hi" })
-                     local t = rex.exec({ "sleep", "5" }, { timeout = 0.2 })
-                     local _, err = rex.exec({ "/no/such/program" })
-                     return r.ok and r.stdout == "hi" and not t.ok and err ~= nil"#)
-            .eval()
-            .unwrap();
-        assert!(ok);
+        let vm = vm_with_rex();
+        assert!(run_js_bool(
+            &vm,
+            r#"const r = rex.exec(["cat"], { stdin: "hi" });
+               const t = rex.exec(["sleep", "5"], { timeout: 0.2 });
+               let err;
+               try { rex.exec(["/no/such/program"]); } catch (e) { err = e; }
+               return r.ok && r.stdout === "hi" && !t.ok && err !== undefined;"#
+        ));
     }
 
     #[test]
-    fn unsupported_calls_answer_nil_and_a_reason() {
-        let lua = lua_with_rex();
-        let ok: bool = lua
-            .load(r#"local r, err = rex.call("session.swap_blocks", {}) return r == nil and err:find("does not support") ~= nil"#)
-            .eval()
-            .unwrap();
-        assert!(ok);
+    fn unsupported_calls_throw_a_reason() {
+        let vm = vm_with_rex();
+        assert!(run_js_bool(
+            &vm,
+            r#"try { rex.call("session.swap_blocks", {}); return false; }
+               catch (e) { return e.message.indexOf("does not support") >= 0; }"#
+        ));
     }
 
     #[test]
     fn actions_see_their_args_and_ids_and_can_stop() {
-        let lua = lua_with_rex();
-        lua.load(r#"rex.action{ name = "a", run = function(ctx, args)
-                      seen = { rex.args.x, rex.session_id, rex.block_id }
-                      rex.stop()
-                      seen = "not stopped"
-                    end }
-                    rex.action{ name = "b", run = function() return rex.args end }"#)
-            .exec()
+        let vm = vm_with_rex();
+        vm.ctx.with(|ctx| {
+            let eval: JsFunction = ctx.globals().get("__nex_eval_file").unwrap();
+            eval.call::<_, JsValue>((
+                "/cfg/init.js",
+                r#"rex.action({ name: "a", run(ctx, args) {
+                     globalThis.seen = [rex.args.x, rex.session_id, rex.block_id];
+                     rex.stop();
+                     globalThis.seen = "not stopped";
+                   } });
+                   rex.action({ name: "b", run() { return rex.args; } });"#,
+            ))
             .unwrap();
-        run_action(&lua, "a", &json!({ "session_id": 4, "block_id": 9 }), &json!({ "x": "y" })).unwrap();
-        let ok: bool = lua.load(r#"return seen[1] == "y" and seen[2] == "4" and seen[3] == "9" and rex.args == nil and rex.block_id == nil"#).eval().unwrap();
-        assert!(ok);
+        });
+        vm.ctx.with(|cx| {
+            run_action(&cx, "a", &json!({ "session_id": 4, "block_id": 9 }), &json!({ "x": "y" })).unwrap()
+        });
+        assert!(run_js_bool(
+            &vm,
+            r#"return seen[0] === "y" && seen[1] === "4" && seen[2] === "9"
+                 && rex.args === undefined && rex.block_id === undefined;"#
+        ));
         // Outside an action there is no client to queue for.
-        let ok: bool = lua.load(r#"return not pcall(rex.client.queue, "session.select", {})"#).eval().unwrap();
-        assert!(ok);
+        assert!(run_js_bool(
+            &vm,
+            r#"try { rex.client.queue("session.select", {}); return false; }
+               catch (e) { return e.message.indexOf("only in an action") >= 0; }"#
+        ));
     }
 
     #[test]
     fn there_are_no_other_servers() {
-        let lua = lua_with_rex();
-        let ok: bool = lua.load(r#"local ok, err = pcall(rex.server, "devbox") return not ok and #rex.servers() == 0 and tostring(err):find("devbox") ~= nil"#).eval().unwrap();
-        assert!(ok);
+        let vm = vm_with_rex();
+        assert!(run_js_bool(
+            &vm,
+            r#"try { rex.server("devbox"); return false; }
+               catch (e) { return rex.servers().length === 0 && e.message.indexOf("devbox") >= 0; }"#
+        ));
     }
 
     #[cfg(unix)]
     #[test]
     fn exec_start_detached_leaves_it_running() {
-        let lua = lua_with_rex();
+        let vm = vm_with_rex();
         let file = std::env::temp_dir().join(format!("nex-detach-{}", std::process::id()));
         let _ = std::fs::remove_file(&file);
-        let ok: bool = lua
-            .load(format!(r#"local h = rex.exec.start({{ "/bin/sh", "-c", "sleep 0.1; echo hi > {}" }}, {{ detach = true }})
-                     return h ~= nil and h:wait().ok"#, file.display()))
-            .eval()
-            .unwrap();
-        assert!(ok);
+        let code = format!(
+            r#"const h = rex.exec.start(["/bin/sh", "-c", "sleep 0.1; echo hi > {}"], {{ detach: true }});
+               return h !== undefined && h.wait().ok;"#,
+            file.display()
+        );
+        assert!(run_js_bool(&vm, &code));
         let started = Instant::now();
         while !file.exists() && started.elapsed() < Duration::from_secs(5) {
             std::thread::sleep(Duration::from_millis(20));
@@ -799,43 +1099,62 @@ mod tests {
         let _ = std::fs::remove_file(&file);
     }
 
+    /// Loads a config folder from `NEX_LOAD_DIR` and prints its state: a
+    /// way to check local plugins load.
+    #[test]
+    #[ignore]
+    fn load_dir_from_env() {
+        let dir = PathBuf::from(std::env::var("NEX_LOAD_DIR").expect("NEX_LOAD_DIR"));
+        let vm = Vm::new();
+        let s = load_from(&vm.ctx, &dir);
+        println!("{}", serde_json::to_string_pretty(&s).unwrap());
+        assert_eq!(s["errors"], json!([]));
+    }
+
     #[test]
     fn layout_block_keeps_its_options() {
-        let lua = lua_with_rex();
-        let ok: bool = lua
-            .load(r#"local b = rex.layout.block{ flavor = "x", options = { command = { "diffdeck" } } }
-                     return b.type == "block" and b.options.command[1] == "diffdeck""#)
-            .eval()
-            .unwrap();
-        assert!(ok);
+        let vm = vm_with_rex();
+        assert!(run_js_bool(
+            &vm,
+            r#"const b = rex.layout.block({ flavor: "x", options: { command: ["diffdeck"] } });
+               return b.type === "block" && b.options.command[0] === "diffdeck";"#
+        ));
     }
 }
 
 #[cfg(test)]
 mod catalog_tests {
-    //! The catalog's DiffDeck and Linear plugins, loaded as Rex loads them,
+    //! The catalog's DiffDeck and Linear plugins, loaded as Nex loads them,
     //! with the app's side answered here.
     use super::*;
 
     /// The app's side is one channel: one test at a time answers it.
     static HOST: Mutex<()> = Mutex::new(());
 
-    const DIFFDECK: &str = include_str!("testdata/diffdeck.lua");
-    const LINEAR: &str = include_str!("testdata/linear.lua");
-    const DIFFNOTE: &str = include_str!("testdata/diffnote.lua");
+    const DIFFDECK: &str = include_str!("testdata/diffdeck.js");
+    const LINEAR: &str = include_str!("testdata/linear.js");
+    const DIFFNOTE: &str = include_str!("testdata/diffnote.js");
 
-    fn load_plugin(lua: &Lua, name: &str, code: &str) {
-        let package: Table = lua.globals().get("package").unwrap();
-        let preload: Table = package.get("preload").unwrap();
-        let f = lua.load(code).set_name(format!("@/cfg/plugins/{name}/init.lua")).into_function().unwrap();
-        preload.set(format!("plugins.{name}"), f).unwrap();
+    /// Writes `files` into a fresh config folder and loads it.
+    fn with_plugins(name: &str, files: &[(&str, &str)]) -> (Vm, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("nex-catalog-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        for (path, code) in files {
+            let p = dir.join(path);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, code).unwrap();
+        }
+        let vm = Vm::new();
+        let state = load_from(&vm.ctx, &dir);
+        assert_eq!(state["errors"], json!([]), "{}", state["errors"]);
+        (vm, dir)
     }
 
     /// Answers host calls on another thread, recording their kinds.
-    fn answer_host(answers: Vec<(&'static str, Json)>) -> (std::thread::JoinHandle<Vec<Json>>, ()) {
+    fn answer_host(answers: Vec<(&'static str, Json)>) -> std::thread::JoinHandle<Vec<Json>> {
         let (tx, mut rx) = futures_channel::mpsc::unbounded::<Json>();
         *EVENTS.get_or_init(Default::default).lock().unwrap() = Some(tx);
-        let h = std::thread::spawn(move || {
+        std::thread::spawn(move || {
             let mut seen = Vec::new();
             let mut answers = answers.into_iter();
             while let Some((kind, value)) = answers.next() {
@@ -851,28 +1170,29 @@ mod catalog_tests {
                 reply(e["id"].as_u64().unwrap(), value);
             }
             seen
-        });
-        (h, ())
+        })
     }
 
     /// The calls the new plugins make, and what the app is asked.
     #[test]
     fn session_block_and_client_calls_reach_the_app() {
         let _serial = HOST.lock().unwrap_or_else(|e| e.into_inner());
-        let lua = new_lua();
-        install(&lua, std::path::Path::new("/cfg")).unwrap();
-        lua.load(r#"rex.action{ name = "go", run = function(ctx)
-                      local view = rex.session.view{}
-                      local proc = rex.block.call("com.superlogical.terminal", "process", { block_id = ctx.block_id })
-                      local list = rex.call("session.list")
-                      local made = rex.call("session.create", { label = "app", initial_windows = { { window_label = "t" } } })
-                      rex.session.close_window{ window_id = 2 }
-                      rex.client.queue("session.select", { session_id = made.session_id })
-                      return view.windows[1].window_id + #list.sessions + #proc.foreground.cwd
-                    end }"#)
-            .exec()
-            .unwrap();
-        let (h, _) = answer_host(vec![
+        let (vm, dir) = with_plugins(
+            "calls",
+            &[(
+                "init.js",
+                r#"rex.action({ name: "go", run(ctx) {
+                     const view = rex.session.view({});
+                     const proc = rex.block.call("com.superlogical.terminal", "process", { block_id: ctx.block_id });
+                     const list = rex.call("session.list");
+                     const made = rex.call("session.create", { label: "app", initial_windows: [{ window_label: "t" }] });
+                     rex.session.close_window({ window_id: 2 });
+                     rex.client.queue("session.select", { session_id: made.session_id });
+                     return Number(view.windows[0].window_id) + list.sessions.length + proc.foreground.cwd.length;
+                   } });"#,
+            )],
+        );
+        let h = answer_host(vec![
             ("view", json!({ "value": { "windows": [{ "window_id": 2 }] } })),
             ("block_method", json!({ "value": { "foreground": { "cwd": "/tmp" } } })),
             ("session_list", json!({ "value": { "sessions": [{ "session_id": 1, "label": "a" }] } })),
@@ -880,9 +1200,12 @@ mod catalog_tests {
             ("close_window", json!({ "value": {} })),
             ("client_queue", json!({ "value": {} })),
         ]);
-        run_action(&lua, "go", &json!({ "session_id": 1, "block_id": 7 }), &json!({})).unwrap();
+        vm.ctx.with(|cx| {
+            run_action(&cx, "go", &json!({ "session_id": 1, "block_id": 7 }), &json!({})).unwrap()
+        });
         let seen = h.join().unwrap();
-        // Ids reach Lua as text, as Rex gives them.
+        let _ = std::fs::remove_dir_all(&dir);
+        // Ids reach JS as text, as Rex gives them.
         assert_eq!(seen[0]["params"]["session_id"], "1", "session filled in");
         assert_eq!(seen[1]["params"]["block_id"], "7");
         assert_eq!(seen[1]["params"]["method"], "process");
@@ -894,44 +1217,61 @@ mod catalog_tests {
     #[test]
     fn the_rex_command_is_answered_by_nex() {
         let _serial = HOST.lock().unwrap_or_else(|e| e.into_inner());
-        let lua = new_lua();
-        install(&lua, std::path::Path::new("/cfg")).unwrap();
-        lua.load(r#"rex.action{ name = "go", run = function()
-                      local ls = rex.exec({ "/opt/homebrew/bin/rex", "--autostart", "false", "ls", "--json" })
-                      local w = rex.exec({ "rex", "--autostart=false", "window", "new", "-s", "3", "Fix it", "--cwd", "/src", "--json", "--", "sh", "-c", "claude --resume x" })
-                      -- The rest go to Nex's rex command (none here), not to the Rex named.
-                      -- No rex on PATH, and no pane to close: the test must not reach the host's rex.
-                      local bad, why = rex.exec({ "/no/such/dir/rex", "block", "close" }, { env = { PATH = "/nonexistent", REX_BLOCK = false } })
-                      result = { rex.json.decode(ls.stdout).sessions[1].label, rex.json.decode(w.stdout).window_id, bad == nil, tostring(why) }
-                    end }"#)
-            .exec()
-            .unwrap();
-        let (h, _) = answer_host(vec![
+        let (vm, dir) = with_plugins(
+            "rexcmd",
+            &[(
+                "init.js",
+                r#"rex.action({ name: "go", run() {
+                     const ls = rex.exec(["/opt/homebrew/bin/rex", "--autostart", "false", "ls", "--json"]);
+                     const w = rex.exec(["rex", "--autostart=false", "window", "new", "-s", "3", "Fix it", "--cwd", "/src", "--json", "--", "sh", "-c", "claude --resume x"]);
+                     // The rest go to Nex's rex command (none here), not to the Rex named.
+                     // No rex on PATH, and no pane to close: the test must not reach the host's rex.
+                     let bad, why;
+                     try { bad = rex.exec(["/no/such/dir/rex", "block", "close"], { env: { PATH: "/nonexistent", REX_BLOCK: false } }); }
+                     catch (e) { why = e; }
+                     globalThis.result = [
+                       rex.json.decode(ls.stdout).sessions[0].label,
+                       rex.json.decode(w.stdout).window_id,
+                       bad === undefined,
+                       String(why),
+                     ];
+                   } });"#,
+            )],
+        );
+        let h = answer_host(vec![
             ("session_list", json!({ "value": { "sessions": [{ "session_id": 3, "label": "src" }] } })),
             ("new_window", json!({ "value": { "window_id": 11, "block_ids": [12] } })),
         ]);
-        run_action(&lua, "go", &json!({}), &json!({})).unwrap();
+        vm.ctx.with(|cx| run_action(&cx, "go", &json!({}), &json!({})).unwrap());
         let seen = h.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(seen[1]["params"]["session_id"], 3);
         assert_eq!(seen[1]["params"]["window_label"], "Fix it");
         assert_eq!(seen[1]["params"]["layout"]["options"], json!({ "cwd": "/src", "command": ["sh", "-c", "claude --resume x"] }));
-        let ok: bool = lua.load(r#"return result[1] == "src" and result[2] == "11" and result[3] and result[4]:find("could not run rex:") ~= nil"#).eval().unwrap();
-        assert!(ok);
+        let ok = vm.ctx.with(|ctx| {
+            ctx.eval::<bool, _>(
+                r#"result[0] === "src" && result[1] === "11" && result[2] && result[3].indexOf("could not run rex:") >= 0"#,
+            )
+        });
+        assert_eq!(ok.ok(), Some(true));
     }
 
     #[test]
     fn diffdeck_and_linear_register_and_diffdeck_asks_to_install() {
         let _serial = HOST.lock().unwrap_or_else(|e| e.into_inner());
-        let lua = new_lua();
-        install(&lua, std::path::Path::new("/cfg")).unwrap();
-        load_plugin(&lua, "diffdeck", DIFFDECK);
-        load_plugin(&lua, "linear", LINEAR);
-        lua.load(r#"require("plugins.diffdeck").setup{ key = "alt+cmd+g" }
-                    require("plugins.linear").setup()"#)
-            .set_name("@/cfg/init.lua")
-            .exec()
-            .unwrap();
-        let state = from_lua(&lua, lua.globals().get::<Function>("__nex_state").unwrap().call::<Value>(()).unwrap()).unwrap();
+        let (vm, dir) = with_plugins(
+            "catalog",
+            &[
+                ("plugins/diffdeck/init.js", DIFFDECK),
+                ("plugins/linear/init.js", LINEAR),
+                (
+                    "init.js",
+                    r#"require("plugins.diffdeck").setup({ key: "alt+cmd+g" });
+                       require("plugins.linear").setup();"#,
+                ),
+            ],
+        );
+        let state = vm.ctx.with(|ctx| state_of(&ctx));
         let names: Vec<_> = state["actions"].as_array().unwrap().iter().map(|a| (a["name"].as_str().unwrap().to_owned(), a["plugin"].as_str().unwrap().to_owned())).collect();
         assert!(names.contains(&("diffdeck_toggle".into(), "diffdeck".into())), "{names:?}");
         assert!(names.contains(&("linear_start".into(), "linear".into())), "{names:?}");
@@ -940,35 +1280,43 @@ mod catalog_tests {
         // Toggle with no DiffDeck pane open: lists panes, asks the pane's
         // directory, then (diffdeck not installed here) asks how to install
         // — cancelled — so nothing opens.
-        let (h, _) = answer_host(vec![
+        let h = answer_host(vec![
             ("list_blocks", json!({ "value": { "blocks": [{ "block_id": 7, "window_id": 3, "label": null }] } })),
             ("pick", json!({ "error": "cancelled" })),
         ]);
-        run_action(&lua, "diffdeck_toggle", &json!({ "session_id": 1, "block_id": 7 }), &json!({})).unwrap();
+        vm.ctx.with(|cx| {
+            run_action(&cx, "diffdeck_toggle", &json!({ "session_id": 1, "block_id": 7 }), &json!({})).unwrap()
+        });
         let seen = h.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(seen[1]["params"]["title"], "DiffDeck is not installed");
     }
 
     #[test]
     fn diffnote_opens_and_hides_a_floating_layer() {
         let _serial = HOST.lock().unwrap_or_else(|e| e.into_inner());
-        let lua = new_lua();
-        install(&lua, std::path::Path::new("/cfg")).unwrap();
-        load_plugin(&lua, "diffnote", DIFFNOTE);
-        lua.load(r#"require("plugins.diffnote").setup{ key = "cmd+shift+r", command = "/usr/bin/true" }"#)
-            .set_name("@/cfg/init.lua")
-            .exec()
-            .unwrap();
+        let (vm, dir) = with_plugins(
+            "diffnote",
+            &[
+                ("plugins/diffnote/init.js", DIFFNOTE),
+                (
+                    "init.js",
+                    r#"require("plugins.diffnote").setup({ key: "cmd+shift+r", command: "/usr/bin/true" });"#,
+                ),
+            ],
+        );
 
         // No diffnote yet: it opens one in a floating layer over the window.
         let tmp = std::env::temp_dir().to_string_lossy().into_owned();
-        let (h, _) = answer_host(vec![
+        let h = answer_host(vec![
             ("list_blocks", json!({ "value": { "blocks": [{ "block_id": 7, "window_id": 3, "label": null }] } })),
             ("view", json!({ "value": { "windows": [{ "window_id": 3, "layers": [{ "layer_id": "tiled-3", "kind": "tiled", "blocks": [{ "block_id": 7 }] }] }] } })),
             ("block_method", json!({ "value": { "foreground": { "cwd": tmp } } })),
             ("new_layer", json!({ "value": { "layer_id": 9, "block_ids": [9] } })),
         ]);
-        run_action(&lua, "diffnote_open", &json!({ "session_id": 1, "block_id": 7 }), &json!({})).unwrap();
+        vm.ctx.with(|cx| {
+            run_action(&cx, "diffnote_open", &json!({ "session_id": 1, "block_id": 7 }), &json!({})).unwrap()
+        });
         let seen = h.join().unwrap();
         let p = &seen[3]["params"];
         assert_eq!(p["window_id"], "3");
@@ -977,13 +1325,16 @@ mod catalog_tests {
         assert_eq!(p["layout"]["block"]["options"]["command"][0], "/usr/bin/true");
 
         // Toggled from the diffnote pane: its floating layer is minimized.
-        let (h, _) = answer_host(vec![
+        let h = answer_host(vec![
             ("list_blocks", json!({ "value": { "blocks": [{ "block_id": 9, "window_id": 3, "label": "diffnote:7" }] } })),
             ("view", json!({ "value": { "windows": [{ "window_id": 3, "layers": [{ "layer_id": 9, "kind": "floating", "state": "normal", "blocks": [{ "block_id": 9 }] }] }] } })),
             ("set_layer_state", json!({ "value": {} })),
         ]);
-        run_action(&lua, "diffnote_open", &json!({ "session_id": 1, "block_id": 9 }), &json!({})).unwrap();
+        vm.ctx.with(|cx| {
+            run_action(&cx, "diffnote_open", &json!({ "session_id": 1, "block_id": 9 }), &json!({})).unwrap()
+        });
         let seen = h.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(seen[2]["params"]["layer_id"], "9");
         assert_eq!(seen[2]["params"]["state"], "minimized");
     }
@@ -991,19 +1342,26 @@ mod catalog_tests {
     #[test]
     fn session_methods_reach_the_host() {
         let _serial = HOST.lock().unwrap_or_else(|e| e.into_inner());
-        let lua = new_lua();
-        install(&lua, std::path::Path::new("/cfg")).unwrap();
-        let (h, _) = answer_host(vec![
+        let h = answer_host(vec![
             ("close_layer", json!({ "value": {} })),
             ("float_block", json!({ "value": { "layer_id": 4 } })),
         ]);
-        lua.load(r#"assert(rex.session.close_layer{ layer_id = 5 })
-                    assert(assert(rex.session.float_block{ block_id = 4 }).layer_id == "4")
-                    local ok, err = rex.session.swap_blocks{ block_id = 4 }
-                    assert(ok == nil and err:find("does not support"))"#)
-            .exec()
-            .unwrap();
+        let (vm, dir) = with_plugins(
+            "methods",
+            &[(
+                "init.js",
+                r#"rex.session.close_layer({ layer_id: 5 });
+                   const layer = rex.session.float_block({ block_id: 4 });
+                   if (String(layer.layer_id) !== "4") throw new Error("no layer 4");
+                   let failed = false;
+                   try { rex.session.swap_blocks({ block_id: 4 }); }
+                   catch (e) { failed = e.message.indexOf("does not support") >= 0; }
+                   if (!failed) throw new Error("swap_blocks should be refused");"#,
+            )],
+        );
         let seen = h.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(seen[0]["params"]["layer_id"], 5);
+        drop(vm);
     }
 }

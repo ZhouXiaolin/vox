@@ -1,4 +1,4 @@
-// Rex plugins (src/state/plugins.ts): an action from init.lua shows in the
+// Rex plugins (src/state/plugins.ts): an action from init.js shows in the
 // Command Palette, its rex.ui.pick is answered from the palette, and
 // backing out tells the plugin "cancelled".
 //

@@ -50,7 +50,7 @@ Settings ▸ Plugins lists the Rex plugins of the [Rex plugin registry](https://
 
 A Rex window opens as a tab in Nex. Plugins that need the `rex` command, Rex's server or floating panes don't work yet, so the page doesn't list them.
 
-To load a plugin of your own, put it in `~/.config/nex/plugins/<name>/init.lua` (on Windows, `%APPDATA%\nex\plugins\`) and turn it on in Settings ▸ Plugins. `~/.config/nex/init.lua` works too, as in Rex.
+To load a plugin of your own, put it in `~/.config/nex/plugins/<name>/init.js` (on Windows, `%APPDATA%\nex\plugins\`) and turn it on in Settings ▸ Plugins. `~/.config/nex/init.js` works too, as in Rex. [docs/plugins.md](docs/plugins.md) is the plugin guide and API reference.
 
 ## Agents working together
 

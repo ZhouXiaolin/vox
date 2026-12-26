@@ -1,6 +1,6 @@
-// Rex plugins (rexpluginmarketplace.com): Lua code in ~/.config/nex that
+// Rex plugins (rexpluginmarketplace.com): JavaScript code in ~/.config/nex that
 // adds actions and keys, as in Rex. Settings ▸ Plugins installs them and
-// sets their options. nex-native downloads and runs the Lua; this side
+// sets their options. nex-native downloads and runs the JavaScript; this side
 // answers what only the app can do: a picker or a text field in the
 // Command Palette, a new window (a tab here) or split, the panes' list.
 // Plugin actions show in the Command Palette and their keys are bound
@@ -31,7 +31,7 @@ export interface PluginAction {
 export interface InstalledPlugin {
   id: string;
   enabled: boolean;
-  /** init.lua loads it, with options of its own. */
+  /** init.js loads it, with options of its own. */
   byInit: boolean;
   options: Record<string, unknown>;
   /** `owner/repo` and the commit, for one Nex downloaded. */
@@ -636,6 +636,12 @@ async function answer(id: number, kind: string, params: any) {
         const input = typedInput(layout);
         if (input) Nex.sendText(pane, input);
         return reply(id, { session_id: session, window_id: tab, window_ids: [tab], block_ids: [pane] });
+      }
+      case "set_block_label": {
+        const pane = num(params.block_id);
+        if (pane == null) return fail(id, "which block?");
+        await A.renamePane(pane, String(params.label ?? ""));
+        return reply(id, {});
       }
       case "close_window":
         await Nex.request({ CloseTab: { tab: num(params.window_id) } });
