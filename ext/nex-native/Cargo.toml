@@ -13,8 +13,8 @@ opencat-v8 = ["opencat-engine/js-v8"]
 opencat-quickjs = ["opencat-engine/js-quickjs"]
 
 [dependencies]
-nsh-core = "0.11.0"
-nsh-base = { version = "0.11.0", default-features = false }
+nsh-core = "0.11.1"
+nsh-base = { version = "0.11.1", default-features = false }
 nex-core = { path = "../../crates/nex-core" }
 futures-channel = "0.3"
 futures-util = "0.3"
