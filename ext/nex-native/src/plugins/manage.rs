@@ -208,7 +208,10 @@ pub fn set_enabled(dir: &Path, id: &str, enabled: bool) -> Result<(), String> {
 pub fn set_options(dir: &Path, id: &str, options: Map<String, Json>) -> Result<(), String> {
     check_id(id)?;
     let mut manifest = read(dir)?;
-    manifest.entry(id.to_owned()).or_default().options = options;
+    let entry = manifest
+        .entry(id.to_owned())
+        .or_insert_with(|| Entry { enabled: super::bundled_default_on(id), ..Default::default() });
+    entry.options = options;
     write(dir, &manifest)
 }
 

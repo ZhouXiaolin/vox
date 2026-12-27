@@ -13,6 +13,7 @@ import { applyAppearance } from "./src/state/appearance";
 import { commands, editsField, keyId, keysOf, pluginCommands, pluginOnlyBinds, setFullScreenToggle, setNoticeDismiss } from "./src/state/commands";
 import { cancelPromptIfLeft, runPluginAction, startPlugins } from "./src/state/plugins";
 import { recordingShortcut, terminalHasKeyboard } from "./src/state/ui";
+import { startMathPreview } from "./src/state/mathPreview";
 import { startNotifications } from "./src/state/notify";
 import { startUpdates } from "./src/state/updates";
 import { startAgentIntegration } from "./src/state/agents";
@@ -65,6 +66,7 @@ const trafficLightsGap = computed(() => (barHeight() - 14) / 2);
 const trafficLightsInset = computed(() => (platform.os === "macos" ? trafficLightsGap() + 67 : 0));
 
 import { CommandPalette } from "./src/overlays/CommandPalette";
+import { CreateDialog } from "./src/overlays/CreateDialog";
 import { SessionSwitcher } from "./src/overlays/SessionSwitcher";
 import { ActivityPopover } from "./src/overlays/ActivityPopover";
 import { ConfirmClose, DiskAccessRequest, Toasts } from "./src/overlays/Notices";
@@ -310,6 +312,9 @@ function Workspace() {
       <If when={overlay()?.kind === "palette"}>
         <CommandPalette />
       </If>
+      <If when={overlay()?.kind === "create"}>
+        <CreateDialog />
+      </If>
       <If when={overlay()?.kind === "switcher"}>
         <SessionSwitcher />
       </If>
@@ -342,6 +347,7 @@ function App() {
   bindShortcuts();
   startNotifications(showPane);
   startRex();
+  startMathPreview();
   startPlugins();
   // A plugin's picker closed without a choice: the plugin hears "cancelled".
   effect(() => {

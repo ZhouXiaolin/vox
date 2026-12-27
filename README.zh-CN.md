@@ -39,6 +39,7 @@ irm https://huacnlee.github.io/nex/install.ps1 | iex
 - **会话、标签页和分屏**，把每个项目的终端放在一起。
 - **命令面板**，输入几个字母就能找到任何操作。
 - **代理状态**，一眼看出哪个编码代理在工作、在等你，或者已经完成。
+- **代理启动**：在“设置 ▸ 终端”里可以开启，新建会话和标签页时先选目录，再选一个代理（Claude Code、Pi、Codex 或 OpenCode，以服务器上找到的为准）并在该目录启动；默认关闭，直接打开终端。
 - **主题**，内置兼容 Rex `SuperDesignTokens` 格式的主题与主题编辑器，也支持导入 Rex、Ghostty 与 iTerm2 主题。
 - **内置 Ghostty 的终端引擎。**
 

@@ -61,143 +61,7 @@ export interface CatalogPlugin {
   reason?: string;
 }
 
-const ISSUE_FIELDS: readonly PluginField[] = [
-  { key: "dir", label: "Folder", kind: "text", description: "Where an issue's tab opens.", placeholder: "~/code/app" },
-  { key: "command", label: "Command", kind: "text", description: "Run in the new tab. {id}, {title}, {branch} and {url} are the issue's.", placeholder: "git switch -c {branch}" },
-  { key: "start", label: "Move to In Progress", kind: "switch", description: "When you pick an issue.", default: true },
-];
-
-const SUPPORTED: Record<string, PluginOverride> = {
-  diffdeck: {
-    name: "DiffDeck",
-    description: "Shows the folder's uncommitted Git changes in a pane.",
-    platforms: ["macos", "linux"],
-  },
-  linear: {
-    name: "Linear",
-    description: "Starts one of your Linear issues in its own tab.",
-    platforms: ["macos"],
-    fields: [
-      { key: "linear-api-key", label: "API key", kind: "secret", description: "Kept in the macOS Keychain.", url: "https://linear.app/settings/account/security" },
-      { key: "team", label: "Team", kind: "text", description: "Lists only this team's issues.", placeholder: "ENG" },
-      ...ISSUE_FIELDS,
-    ],
-  },
-  jira: {
-    name: "Jira",
-    description: "Starts one of your Jira issues in its own tab.",
-    platforms: ["macos"],
-    fields: [
-      { key: "site", label: "Site", kind: "text", required: true, placeholder: "your-team.atlassian.net" },
-      { key: "email", label: "Email", kind: "text", required: true, description: "Of the account the API token is for.", placeholder: "you@example.com" },
-      { key: "jira-api-token", label: "API token", kind: "secret", description: "Kept in the macOS Keychain.", url: "https://id.atlassian.com/manage-profile/security/api-tokens" },
-      { key: "project", label: "Project", kind: "text", description: "Lists only this project's issues.", placeholder: "ENG" },
-      ...ISSUE_FIELDS,
-    ],
-  },
-  homemade: {
-    name: "Homemade",
-    description: "Opens your Homemade VMs over SSH. Needs the homemade command.",
-    entry: "homemade.lua",
-    platforms: ["macos", "linux"],
-  },
-  "rex-claude-history": {
-    name: "Claude History",
-    description: "Opens one of your closed Claude Code sessions again in a new tab.",
-  },
-  "rex-worktree": {
-    name: "Worktree",
-    description: "Opens each Git worktree in a tab of its repository's session.",
-    entry: "lua/init.lua",
-    fields: [
-      { key: "worktree_root", label: "Worktrees folder", kind: "text", description: "Where new worktrees go.", placeholder: "~/code/worktrees" },
-      { key: "branch_prefix", label: "Branch prefix", kind: "text", description: "Starts the name of a new worktree's branch.", placeholder: "feat/" },
-    ],
-  },
-  download: {
-    name: "Download",
-    description: "Downloads a file from the focused terminal's machine, local or remote.",
-    entry: "download.lua",
-    platforms: ["macos"],
-    fields: [
-      { key: "key", label: "Shortcut", kind: "text", description: "Picks a file to download.", placeholder: "alt+cmd+s" },
-      { key: "dir", label: "Folder", kind: "text", description: "Where downloads go.", placeholder: "~/Downloads" },
-    ],
-  },
-  clickup: {
-    name: "ClickUp",
-    description: "Browse your ClickUp tasks in a side pane, and start one in its own tab.",
-    platforms: ["macos"],
-    fields: [
-      { key: "clickup-api-key", label: "API key", kind: "secret", description: "Kept in the macOS Keychain.", url: "https://app.clickup.com/settings/apps" },
-      ...ISSUE_FIELDS,
-    ],
-  },
-  handoff: {
-    name: "Agent Handoff",
-    description: "When Claude Code or Codex stops, opens another agent in a new tab, briefed on its last reply.",
-    platforms: ["macos"],
-  },
-  "rex-tree": {
-    name: "File Tree",
-    description: "A live file tree beside Claude Code or Codex. Needs the rextree program (brew install travelingflwr/tap/rextree).",
-    entry: "rex/rextree.lua",
-    platforms: ["macos", "linux"],
-  },
-  "rex-routines": {
-    name: "Routines",
-    description: "Starts a saved prompt for your coding agent in a tab of each of its projects. By hand only: no schedules or routines view on Nex.",
-    platforms: ["macos", "linux"],
-    fields: [
-      { key: "key", label: "Shortcut", kind: "text", description: "Picks a routine to run.", placeholder: "shift+cmd+r" },
-      { key: "agent", label: "Agent command", kind: "text", description: "{prompt} and {name} are the routine's.", placeholder: "claude --name {name} -- {prompt}" },
-    ],
-  },
-  filecmd: {
-    name: "File Command",
-    description: "Runs a command of your choice, such as less, on a copied file path in a floating pane.",
-    entry: "filecmd.lua",
-    platforms: ["macos"],
-    fields: [{ key: "key", label: "Shortcut", kind: "text", description: "Picks a command to run on the copied path.", placeholder: "alt+cmd+o" }],
-  },
-  diffnote: {
-    name: "Diffnote",
-    description: "Reviews the focused folder's Git diff in a floating pane, with line comments. Needs the diffnote program (github.com/galihhhp/diffnote).",
-    entry: "rex/diffnote.lua",
-    platforms: ["macos", "linux"],
-    fields: [{ key: "key", label: "Shortcut", kind: "text", description: "Opens diffnote on the focused folder.", placeholder: "cmd+shift+r" }],
-  },
-  // Found on rexplugins.dev (every GitHub repository tagged rex-plugin).
-  "rex-ghq": {
-    name: "ghq",
-    description: "Opens one of your ghq repositories in a tab. Needs the ghq command.",
-    entry: "lua/rex-ghq/init.lua",
-    platforms: ["macos", "linux"],
-    fields: [{ key: "key", label: "Shortcut", kind: "text", description: "Picks a repository.", placeholder: "cmd+g" }],
-  },
-  "rex-open-in": {
-    name: "Open In",
-    description: "Opens the focused terminal's folder in your editor.",
-    entry: "lua/rex_open_in.lua",
-    platforms: ["macos", "linux"],
-    fields: [{ key: "key", label: "Shortcut", kind: "text", description: "Picks an editor.", placeholder: "cmd+shift+o" }],
-  },
-  "panes-rex": {
-    name: "Panes",
-    description: "Rotates a split, pulls another pane beside the focused one, or goes to a pane you pick.",
-    entry: "lua/panes/init.lua",
-  },
-  "rex-obsidian": {
-    name: "Obsidian",
-    description: "Adds to today's daily note, starts a note from a template, or opens a note in your editor.",
-  },
-  "java-dev-rex-plugins": {
-    name: "Java Dev",
-    description: "Runs Maven, Gradle and Docker tasks for the focused project in a pane.",
-    entry: "lua/java-dev-rex-plugins/init.lua",
-    platforms: ["macos", "linux"],
-  },
-};
+const SUPPORTED: Record<string, PluginOverride> = {};
 
 const SERVER = "Needs Rex's server.";
 // Draws its view in a window of its own, laid over the pane it finds in
@@ -206,6 +70,24 @@ const OVERLAY = "Draws over Rex's own window, so it can't find a Nex pane.";
 
 /** What Nex lacks for each registry entry it can't run. */
 const REASONS: Record<string, string> = {
+  diffdeck: "Requires a JavaScript entry point.",
+  linear: "Requires a JavaScript entry point.",
+  jira: "Requires a JavaScript entry point.",
+  homemade: "Requires a JavaScript entry point.",
+  "rex-claude-history": "Requires a JavaScript entry point.",
+  "rex-worktree": "Requires a JavaScript entry point.",
+  download: "Requires a JavaScript entry point.",
+  clickup: "Requires a JavaScript entry point.",
+  handoff: "Requires a JavaScript entry point.",
+  "rex-tree": "Requires a JavaScript entry point.",
+  "rex-routines": "Requires a JavaScript entry point.",
+  filecmd: "Requires a JavaScript entry point.",
+  diffnote: "Requires a JavaScript entry point.",
+  "rex-ghq": "Requires a JavaScript entry point.",
+  "rex-open-in": "Requires a JavaScript entry point.",
+  "panes-rex": "Requires a JavaScript entry point.",
+  "rex-obsidian": "Requires a JavaScript entry point.",
+  "java-dev-rex-plugins": "Requires a JavaScript entry point.",
   rexphone: OVERLAY,
   "revyl-rex": OVERLAY,
   rexstage: OVERLAY,
@@ -264,6 +146,7 @@ const BUILT_IN: readonly RegistryPlugin[] = [
   { id: "rex-routines", name: "rex-routines", description: "", repository: "https://github.com/hermanschutte/rex-routines", platforms: ["macos", "linux"] },
   { id: "filecmd", name: "rex-filecmd", description: "", repository: "https://github.com/williamrowell/rex-filecmd", platforms: ["macos"] },
   { id: "diffnote", name: "Diffnote", description: "", repository: "https://github.com/galihhhp/diffnote", platforms: ["macos", "linux"] },
+  // Found on rexplugins.dev (every GitHub repository tagged rex-plugin).
   { id: "rex-ghq", name: "rex-ghq", description: "", repository: "https://github.com/p-chan/rex-ghq" },
   { id: "rex-open-in", name: "rex-open-in", description: "", repository: "https://github.com/alexeyco/rex-open-in" },
   { id: "panes-rex", name: "panes.rex", description: "", repository: "https://github.com/kevinswiber/panes.rex" },
@@ -335,7 +218,28 @@ const entries = computed(() => {
 /** The plugins for this system, by name. */
 export const catalog = computed(() => entries().filter((p) => p.platforms.includes(platform.os)));
 
-export const catalogPlugin = (id: string) => entries().find((p) => p.id === id);
+const BUNDLED: readonly CatalogPlugin[] = [
+  {
+    id: "opencat-video",
+    name: "OpenCat Video",
+    description: "Renders an OpenCat HTML composition to a video with OpenCat (native Metal) and plays it beside the terminal.",
+    repository: "",
+    url: "",
+    platforms: ["macos"],
+    fields: [
+      {
+        key: "opencatPath",
+        label: "OpenCat path",
+        kind: "text",
+        description: "Path to the opencat binary. Empty looks at OPENCAT_PATH, NEX_OPENCAT, and PATH, then the opencat built in the folder beside the Nex source (../opencat/target/release/opencat).",
+        placeholder: "opencat",
+      },
+    ],
+    supported: true,
+  },
+];
+
+export const catalogPlugin = (id: string) => entries().find((p) => p.id === id) ?? BUNDLED.find((p) => p.id === id);
 
 // Reading the registry: from Storage at once, then from the network.
 

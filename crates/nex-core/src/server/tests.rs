@@ -585,7 +585,7 @@ fn a_new_app_speaks_5_to_a_server_of_protocol_5() {
     let address = listener.local_addr().unwrap().to_string();
     let old = thread::spawn(move || {
         let mut tried = Vec::new();
-        for stream in listener.incoming().take(4) {
+        for stream in listener.incoming().take(5) {
             let stream = stream.unwrap();
             let mut r = BufReader::new(stream.try_clone().unwrap());
             let mut w = BufWriter::new(stream);
@@ -622,7 +622,7 @@ fn a_new_app_speaks_5_to_a_server_of_protocol_5() {
     });
     assert_eq!(m.session(1).unwrap().tabs[0].layout, Layout::Pane(3));
     assert!(m.session(1).unwrap().hidden.is_empty());
-    assert_eq!(old.join().unwrap(), vec![PROTOCOL_VERSION, 7, 6, 5]);
+    assert_eq!(old.join().unwrap(), vec![PROTOCOL_VERSION, 8, 7, 6, 5]);
 }
 
 #[cfg(unix)]

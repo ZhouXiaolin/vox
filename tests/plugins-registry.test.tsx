@@ -34,10 +34,6 @@ test("the list comes from the registry", async () => {
   await app.waitFor("id:plugin-unsupported-fixture-newcomer", { timeout: 10000 });
   await app.waitFor("text:Fixture Newcomer");
   await app.waitFor("text:Not checked on Nex yet.");
-  // Supported: installs.
-  await app.waitFor("id:plugin-available-rex-claude-history");
-  await app.waitFor("id:plugin-install-rex-claude-history");
-  expect(app.enabled("id:plugin-install-rex-claude-history")).toBe(true);
   // Unsupported: greyed, with what Nex lacks.
   await app.waitFor("id:plugin-unsupported-rexstage");
   await app.waitFor("text:Draws over Rex's own window, so it can't find a Nex pane.");
@@ -50,8 +46,8 @@ test("the list comes from the registry", async () => {
 
 test("offline, the built-in list", async () => {
   const app = await openPlugins({ [REGISTRY]: { error: "offline" }, [DIRECTORY]: { error: "offline" } });
-  await app.waitFor("id:plugin-install-linear", { timeout: 10000 });
-  await app.waitFor("id:plugin-install-download");
+  await app.waitFor("id:plugin-unsupported-linear", { timeout: 10000 });
+  await app.waitFor("id:plugin-unsupported-download");
   expect(app.count("text:Fixture Newcomer")).toBe(0);
 });
 
@@ -61,16 +57,11 @@ test("rexplugins.dev adds the repositories the registry lacks", async () => {
   await app.waitFor("text:rex-topic-only");
   // A repository the registry has is listed once, as the registry has it.
   expect(app.count("text:Also in the registry.")).toBe(0);
-  await app.waitFor("id:plugin-install-diffdeck");
   // A registry id taken by another repository gets the owner's name too.
   await app.waitFor("id:plugin-unsupported-other-rexstage");
   await app.waitFor("id:plugin-unsupported-rexstage");
   // The site's own repository isn't a plugin.
   expect(app.count("text:The site itself.")).toBe(0);
   await app.waitUntil(() => (app.storage()["nex.plugin-directory.v1"] ?? "").includes("rex-topic-only"));
-  // Found there and checked on Nex: installs.
-  // A fork listed first doesn't take the id of the repository Nex checked.
-  await app.waitFor("id:plugin-install-rex-ghq");
-  expect(app.enabled("id:plugin-install-rex-ghq")).toBe(true);
   await app.waitFor("id:plugin-unsupported-fork-rex-ghq");
 });

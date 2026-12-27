@@ -107,6 +107,12 @@ const BYTES_PER_LINE: usize = 2048;
 /// The cell size, in pixels, until a client gives its own.
 pub const DEFAULT_CELL: (u16, u16) = (8, 16);
 
+pub struct ViewportLine {
+    pub text: String,
+    pub start: usize,
+    pub end: usize,
+}
+
 pub struct Emulator {
     term: Terminal,
     events: Vec<EmuEvent>,
@@ -303,6 +309,40 @@ impl Emulator {
             .and_then(|mut f| f.format_alloc())
             .map(|b| String::from_utf8_lossy(&b).into_owned())
             .unwrap_or_default()
+    }
+
+    pub fn viewport_lines(&self) -> Vec<ViewportLine> {
+        use ghostty_vt::render::{CellIterator, RenderState, RowIterator};
+        let Ok(mut state) = RenderState::new() else { return Vec::new() };
+        let Ok(snapshot) = state.update(&self.term) else { return Vec::new() };
+        let Ok(mut row_holder) = RowIterator::new() else { return Vec::new() };
+        let Ok(mut rows) = row_holder.update(&snapshot) else { return Vec::new() };
+        let mut out: Vec<ViewportLine> = Vec::new();
+        let mut prev_wrapped = false;
+        let mut y = 0usize;
+        while let Some(row) = rows.next() {
+            let wrapped = row.raw_row().ok().and_then(|r| r.is_wrapped().ok()).unwrap_or(false);
+            let mut text = String::new();
+            if let Ok(mut cell_holder) = CellIterator::new() {
+                if let Ok(mut cells) = cell_holder.update(row) {
+                    while let Some(cell) = cells.next() {
+                        let _ = cell.graphemes_utf8(&mut text);
+                    }
+                }
+            }
+            let text = text.trim_end().to_owned();
+            if y > 0 && prev_wrapped {
+                if let Some(last) = out.last_mut() {
+                    last.text.push_str(&text);
+                    last.end = y;
+                }
+            } else {
+                out.push(ViewportLine { text, start: y, end: y });
+            }
+            prev_wrapped = wrapped;
+            y += 1;
+        }
+        out
     }
 
     /// The text of the screen's rows (the viewport), trailing blanks trimmed.

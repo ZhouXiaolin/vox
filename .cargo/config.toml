@@ -1,3 +1,12 @@
+# nsh-core 0.11.0, patched: opencat-core (a dependency of the OpenCat
+# preview) turns on taffy's `flexbox_balance` feature, which adds the
+# `FlexWrap::Balance` / `FlexWrap::BalanceReverse` variants the published
+# nsh-core's exhaustive match in `core/layout_tree.rs` does not cover.
+# The local copy (a sibling of `opencat`) adds a wildcard arm; nothing
+# else differs. Path overrides are relative to the directory holding
+# this `.cargo` folder.
+paths = ["../nsh-core"]
+
 # libghostty-vt's official Windows build links with lld (no Zig needed).
 [env]
 GHOSTTY_VT_PREBUILT_MSVC = "1"

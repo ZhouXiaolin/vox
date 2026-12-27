@@ -1,13 +1,15 @@
 # Nex Plugins
 
-A plugin is JavaScript code in `~/.config/nex/plugins/` (Windows: `%APPDATA%\nex\plugins\`). Nex runs it in a QuickJS VM on a thread of its own and gives it the `rex` API: it registers actions and keys, shows pickers, opens panes and tabs, reads files and runs programs.
+A plugin is JavaScript code in `~/.config/nex/plugins/` (Windows: `%APPDATA%\nex\plugins\`). Nex runs each plugin in a QuickJS VM on a plugin thread. The plugin can register actions and keys, show pickers, open panes and tabs, read files, and run programs.
+
+New plugins use the global `nex` API. It uses JavaScript names and `camelCase` data. The older global `rex` API remains available with its original `snake_case` interface. Both APIs use the same action registry and the same host protocol.
 
 This document has two parts:
 
-1. **Plugin guide**: how a plugin is laid out, loaded and written.
-2. **API reference**: what the runtime provides.
+1. **Plugin guide**: plugin layout, loading, authoring, and type checking.
+2. **API reference**: runtime behavior, calls, types, and compatibility.
 
-The runtime lives in `ext/nex-native/src/plugins/`; `rex.js` there is the exact API surface.
+The runtime is in `ext/nex-native/src/plugins/rex.js`. Author types are in `ext/nex-native/src/plugins/nex.d.ts`.
 
 ---
 
@@ -15,31 +17,29 @@ The runtime lives in `ext/nex-native/src/plugins/`; `rex.js` there is the exact 
 
 ### 1.1 Layout
 
-```
+```text
 ~/.config/nex/
-  plugins.json              # which plugins Nex loads and with what options
-  init.js                   # optional: your own setup code (loaded first)
+  plugins.json
+  init.js
   plugins/
     my-plugin/
-      init.js               # entry point (required; or ../my-plugin.js)
-      lib/                  # optional helpers, on the require path
-      bin/                  # optional programs; @BINDIR@ becomes this folder
+      init.js
+      lib/
+      bin/
 ```
 
-- An id names a folder and a module. It contains only ASCII letters, digits, `-` and `_`.
+- An id names a folder and a module. It contains only ASCII letters, digits, `-`, and `_`.
 - A single-file plugin may be `plugins/<id>.js` instead of a folder.
 - Names that start with `.` are skipped.
 - A folder with `init.js` wins over a file with the same id.
+- `lib/` is on the plugin's require path.
+- `@BINDIR@` is replaced with the plugin's `bin/` folder in downloaded plugins.
 
 ### 1.2 Entry point and lifecycle
 
 ```js
-// plugins/my-plugin/init.js
 function setup(options, ctx) {
-  // options: the plugin's options (see 1.4)
-  // ctx:     { id: "my-plugin", dir: "/…/plugins/my-plugin" }
-
-  rex.action({
+  nex.action({
     name: "my_hello",
     title: "My Plugin: Say Hello",
     category: "My Plugin",
@@ -47,60 +47,83 @@ function setup(options, ctx) {
     keywords: "hello example",
     args: { name: "string?" },
     run(ctx, args) {
-      rex.ui.pick({ title: `Hello, ${args.name ?? "world"}!`, items: [{ id: "ok", title: "OK" }] });
+      nex.ui.pick({
+        title: `Hello, ${args.name ?? "world"}!`,
+        items: [{ id: "ok", title: "OK" }],
+      });
       return { ok: true };
     },
   });
 
-  if (options.key) rex.bind(options.key, "my_hello");
+  if (options.key) nex.bind(options.key, "my_hello");
 }
 
 module.exports = { setup };
 ```
 
-Nex loads the plugin in this order:
+`setup(options, ctx)` receives this context:
 
-1. `~/.config/nex/init.js` runs, if it exists. It may `require("plugins.<id>").setup(options)` itself.
-2. For every entry in `plugins.json` with `enabled: true` whose id was not loaded by `init.js`, Nex calls `require("plugins.<id>").setup(options, ctx)`.
+- `options`: the plugin's option object, covered in 1.4.
+- `ctx`: `{ id, dir }`. `dir` is the plugin folder.
 
-A plugin that `init.js` already loaded is not loaded a second time; `init.js`'s options win.
+Nex loads plugins in this order:
 
-On reload, Nex builds a new VM and runs this again. Every module is evaluated again, so module-level state is lost. Keep persistent state in files (see 1.7).
+1. `~/.config/nex/init.js` runs, if it exists. It may call `require("plugins.<id>").setup(options)` itself.
+2. For each `plugins.json` entry with `enabled: true`, Nex calls `require("plugins.<id>").setup(options, ctx)` when `init.js` did not load that id.
+3. On macOS, Nex loads the bundled `opencat-video` plugin from its own code when `plugins/` has no plugin of that id. See 1.11.
 
-Plugins fail alone: an error in one plugin's `setup` is reported in Settings ▸ Plugins and logged, and the other plugins still load.
+`init.js` options win. Nex does not load that plugin a second time.
+
+On reload, Nex creates a new VM and runs setup again. Module-level state is lost. Keep persistent state in files. See 1.8.
+
+Each plugin loads independently. A setup error appears in Settings ▸ Plugins and in the log. Other plugins still load.
 
 ### 1.3 Actions and keys
 
-`rex.action(spec)` registers an action. The Command Palette lists it and `rex do <name>` (or `rex.invoke`) runs it.
+`nex.action(spec)` registers an action. The Command Palette lists it. `rex do <name>`, `nex.invoke`, and `rex.invoke` can run it.
 
 | Field | Required | Meaning |
 |---|---|---|
-| `name` | yes | Unique id, `<plugin>_<action>` by convention. |
-| `title` | no | Shown in the Command Palette; defaults to `name`. |
-| `description` | no | One sentence on what the action does. |
-| `category` | no | Groups actions in the palette. |
-| `keywords` | no | Extra search words, space-separated. |
-| `args` | no | Argument names mapped to Rex types, such as `{ dir: "string?", force: "boolean?" }`. Metadata only: Nex does not validate arguments. |
-| `run` | yes | `function (ctx, args) { … }`. Returns a JSON value (or `undefined`). |
+| `name` | yes | Unique id. `<plugin>_<action>` is a common convention. |
+| `title` | no | Command Palette title. Defaults to `name`. |
+| `description` | no | One sentence about the action. |
+| `category` | no | Command Palette group. |
+| `keywords` | no | Extra search words separated by spaces. |
+| `args` | no | Argument metadata such as `{ dir: "string?", force: "boolean?" }`. Nex does not validate it. |
+| `run` | yes | `function (ctx, args)`. Returns a JSON value or `undefined`. |
 
-How an action ends:
+An action ends in one of these ways:
 
-- **Return a value**: the value is the action's result. `rex do` prints it as JSON. It must be JSON-serializable; a returned function throws.
-- **Throw an `Error`**: the message becomes the error toast for a person, or the `rex do` error. Throw short, readable messages.
-- **`rex.stop(code)`**: ends an action early without an error.
+- Return a JSON value. `rex do` prints it as JSON. A function or non-JSON value throws.
+- Throw an `Error`. Its message becomes an error toast or a `rex do` error.
+- Call `nex.stop(code)`. This ends the action without an error.
 
-`run(ctx, args)` receives:
+`run(ctx, args)` receives a camelCase context:
 
-- `ctx`: `{ session_id, window_id, block_id, client_id, origin, cwd }`, the focused pane and its context. `origin` is `"palette"` for keys and the palette. Values may be `null` when there is no such pane.
-- `args`: the arguments given by `rex do` or `rex.invoke` (an object).
+```js
+{
+  sessionId: "7",
+  windowId: "3",
+  blockId: "9",
+  clientId: "1",
+  origin: "palette",
+  cwd: "/path/to/project",
+}
+```
 
-`rex.bind(key, target)` binds a key such as `"alt+cmd+g"` or `"ctrl+cmd+n"`. `target` is an action name or a function. A function target becomes a hidden action, listed in neither the palette nor `state` as a normal action.
+`origin` is `"palette"`, `"invoke"`, or `"rex do"`. Missing or absent fields keep `null` or `undefined`.
+
+Inside `run`, the same values are available on `nex`. `nex.args`, `nex.sessionId`, `nex.windowId`, `nex.blockId`, `nex.clientId`, `nex.origin`, and `nex.cwd` read the active action context. Nested `nex.invoke` or `rex.invoke` calls switch these values while the inner action runs. The outer values return after the inner action ends.
+
+`args` is the action argument object. Nex keeps its keys and values unchanged.
+
+`nex.bind(key, target)` binds a key such as `"alt+cmd+g"` or `"ctrl+cmd+n"`. `target` is an action name or a function. A function target becomes a hidden action. It does not appear as a normal action in the palette.
 
 ### 1.4 Options and secrets
 
-Options reach `setup(options, ctx)` in two ways:
+Options reach `setup(options, ctx)` from two sources:
 
-- **Settings ▸ Plugins**: stored in `~/.config/nex/plugins.json`:
+- **Settings ▸ Plugins**: stored in `~/.config/nex/plugins.json`.
 
   ```json
   {
@@ -108,147 +131,253 @@ Options reach `setup(options, ctx)` in two ways:
       "enabled": true,
       "options": { "dir": "~/code/app", "command": "make test" },
       "repository": "owner/repo",
-      "commit": "0123abc…"
+      "commit": "0123abc"
     }
   }
   ```
 
-- **`init.js`**: `require("plugins.my-plugin").setup({ … })` passes the object directly.
+- **`init.js`**: `require("plugins.my-plugin").setup({ ... })` passes the object directly.
 
-Option keys are the plugin's own, in `snake_case` (`worktree_root`, `label_suffix`). Keep the defaults in one `defaults` object and merge them in `setup`:
+Option keys belong to the plugin. Keep defaults in one object and merge them in `setup`.
 
 ```js
-const defaults = { action: "my_hello", key: false, label_suffix: "-my" };
+const defaults = { action: "my_hello", key: false, labelSuffix: "-my" };
 
-function setup(opts) {
-  const o = { ...defaults, ...(opts || {}) };
-  // …
+function setup(options) {
+  const config = { ...defaults, ...(options || {}) };
+  return config;
 }
 ```
 
-Secrets (API tokens) never go in `plugins.json`. They live in the macOS Keychain as generic passwords, with the field key as the service name. Read one with:
+Secrets never go in `plugins.json`. On macOS they live in the Keychain as generic passwords. The field key is the service name.
 
 ```js
-const r = rex.exec(["security", "find-generic-password", "-s", "linear-api-key", "-w"]);
-const key = r.ok ? r.stdout.trim() : undefined;
+const result = nex.exec([
+  "security",
+  "find-generic-password",
+  "-s",
+  "linear-api-key",
+  "-w",
+]);
+const key = result.ok ? result.stdout.trim() : undefined;
 ```
 
-The Settings form fields (labels, placeholders, which options are secrets) come from the plugin catalog in `src/state/plugin-catalog.ts`.
+The Settings form comes from `src/state/plugin-catalog.ts`.
 
-### 1.5 Coding conventions
+### 1.5 TypeScript and JavaScript type checking
 
-These are the conventions the bundled plugins follow. Follow them in new plugins.
+`nex.d.ts` is an exported type module. It does not declare application globals. A plugin opts in by referencing its types in the plugin project.
 
-**Modules.** CommonJS. `module.exports = { setup }` for an entry point; helper modules export named functions, `module.exports = { parse, next }`. One module does one thing; split big plugins into `lib/`.
+Create an ambient declaration beside the plugin sources. Use `NexPluginApi` for setup and action modules.
 
-**Names.** `camelCase` for everything inside the plugin: functions, variables, string-table keys. Keep `snake_case` at the boundaries only:
+```ts
+import type {
+  EnvironmentVariables,
+  FsApi,
+  NexPluginApi,
+} from "/absolute/path/to/ext/nex-native/src/plugins/nex.d.ts";
 
-- user option keys and action names (`worktree_root`, `mvn_build`);
-- action argument names, Rex call parameters and event fields (`session_id`, `block_id`, `anchor_id`);
-- keys of values returned to scripts, the CLI and external JSON (`block_id`, `files`, `ok`, `error`).
+declare global {
+  const nex: NexPluginApi;
+  const fs: FsApi;
+  const process: { readonly env: EnvironmentVariables };
+}
 
-**Results.** Helpers return nullish values or plain objects, not tuples.
+export {};
+```
+
+Use `NexScriptApi` in a separate script project. It exposes the script-only `args`, timers, `sleep`, and `wait` members.
+
+```ts
+import type {
+  EnvironmentVariables,
+  FsApi,
+  NexScriptApi,
+} from "/absolute/path/to/ext/nex-native/src/plugins/nex.d.ts";
+
+declare global {
+  const nex: NexScriptApi;
+  const fs: FsApi;
+  const process: { readonly env: EnvironmentVariables };
+}
+
+export {};
+```
+
+Include that declaration in the plugin's `tsconfig.json`. Use `noEmit` for JavaScript checking so `checkJs` does not write next to the source files.
+
+```json
+{
+  "compilerOptions": {
+    "target": "ES2020",
+    "module": "CommonJS",
+    "strict": true,
+    "allowJs": true,
+    "checkJs": true,
+    "noEmit": true
+  },
+  "include": ["**/*.ts", "**/*.js", "**/*.d.ts"]
+}
+```
+
+A TypeScript plugin can annotate its CommonJS export.
+
+```ts
+import type { PluginModule } from "/absolute/path/to/ext/nex-native/src/plugins/nex.d.ts";
+
+interface Options {
+  key?: string;
+}
+
+const plugin: PluginModule<Options> = {
+  setup(options) {
+    nex.action({
+      name: "my_action",
+      title: "My plugin action",
+      run() {
+        return { ok: true };
+      },
+    });
+    if (options.key) nex.bind(options.key, "my_action");
+  },
+};
+
+export = plugin;
+```
+
+A JavaScript plugin can rely on the ambient `nex` type when `checkJs` is enabled.
 
 ```js
-// not this
-const [data, err] = runJson(argv);
+function setup() {
+  nex.action({
+    name: "my_action",
+    title: "My plugin action",
+    run(ctx, args) {
+      return { blockId: ctx.blockId, name: args.name ?? "world" };
+    },
+  });
+}
 
-// this
-const { data, error } = runJson(argv);
-if (!data) return { error };
+module.exports = { setup };
 ```
 
-Use `undefined` or `null` for "not found" and "cancelled". Throw an `Error` for failure a person must see. Keep failures inside helpers explicit: return `{ error }` or `{ ok: false, error }`.
+Run the project check without emitting files:
 
-**JavaScript.** The VM is ES2020. Use `?.`, `??`, template literals, destructuring and spread, `Map`/`Set`, and the array methods (`map`, `filter`, `find`, `some`, `flatMap`). Avoid `??=`, `||=` and `String.prototype.replaceAll`: they are not verified in this runtime. Avoid shell strings when an argv array does the job.
+```sh
+tsc --noEmit
+```
 
-**Names in scope.** Do not shadow a function with a local of the same name (`const job = job(...)` breaks with a TDZ error). Rename the result or the function.
+Compile TypeScript sources to ES2020 CommonJS when the plugin loads emitted JavaScript:
 
-**Shell commands.** Quote every value put in a shell string with one helper:
+```sh
+tsc -p . --noEmit false --outDir dist
+```
+
+Copy the emitted `dist/init.js` into the plugin directory as `init.js`. Nex loads JavaScript files, so the plugin must contain that copied entry file.
+
+The type module includes setup, action and bind callbacks, typed events, session methods and results, layouts, blocks, picker results, exec results, files, and the script-only API. Keep user action data typed in your own interfaces. The API does not use `any` or an open string map for protocol methods.
+
+### 1.6 Coding conventions
+
+**Modules.** Use CommonJS. Export `{ setup }` from an entry file. Export named helpers from `lib/` modules. Keep one purpose per module.
+
+**Names.** Use `camelCase` for functions, variables, protocol fields, and API calls. Use `snake_case` for user option keys and action names when those names come from existing Rex plugins. Action argument names come from the caller. Custom data stays unchanged.
+
+**Results.** Return plain objects or nullish values. Use explicit `{ error }` or `{ ok: false, error }` results inside helpers. Throw `Error` for failures that a person must see.
+
+**JavaScript.** The VM supports ES2020 syntax. Use `?.`, `??`, spread, destructuring, `Map`, `Set`, and array methods. Avoid `??=`, `||=`, and `String.prototype.replaceAll`.
+
+**Names in scope.** Do not shadow a function with a local of the same name. A declaration such as `const job = job(...)` causes a temporal dead zone error.
+
+**Shell commands.** Quote each value placed in a shell string.
 
 ```js
-const q = (s) => `'${String(s).replace(/'/g, "'\\''")}'`;
+const quoteShell = (value) => `'${String(value).replace(/'/g, "'\\''")}'`;
 ```
 
-**Values sent out.** Omit optional keys instead of setting them to `undefined`. `undefined` object keys are dropped; `undefined` array entries become `null`.
+**Values sent out.** Omit optional keys instead of assigning `undefined`. Nex drops `undefined` object keys. It turns `undefined` array entries into `null`.
 
-**Strings.** Keep user-facing text in a string table, one object per language, built by a `makeStrings(isZh)` function. Select with an option (`lang`) or the environment. Never concatenate translated fragments with spaces: use template literals.
+**Strings.** Keep user-facing text in one table per language. Build the table in a `makeStrings(language)` function. Select it from an option or the environment.
 
-**Configuration.** Keep `defaults` at the top of the file, near the action names. Read every option once in `setup`/`load` and pass the resolved object down; do not re-read `opts` in helpers.
+**Configuration.** Read options once in `setup`. Pass the resolved object to helpers.
 
-### 1.6 Limits of the runtime
+### 1.7 Limits and synchronous behavior
 
-- **One thread.** `setup`, every action, every event handler and every `rex do` call share the plugin thread. A blocking call (`rex.ui.pick`, `rex.exec`, `rex.wait`) stops all other plugins until it returns. Do not busy-wait or sleep in an action. For background work, start a detached process (`rex.exec.start(argv, { detach: true })`) or a shell job. Interactive flows (pickers, `rex.ui.input`) are meant to block while a person answers.
-- **The app can only do what the host calls support.** Unsupported calls throw `Nex does not support … yet`. See 2.6 for the supported set.
-- **No network API.** There is no `fetch`. Use `rex.exec(["curl", …])` or a program in `bin/`.
-- **No Node.js modules.** `require` loads JavaScript files only (see 2.1). `fs` is a small synchronous file API.
-- **No floating point precision quirks beyond ES2020 number**, and no BigInt-specific APIs.
+- **Plugin VM.** Setup, actions, and event handlers share one plugin VM and one plugin thread. `rex do <action>` runs the registered action in that VM.
+- **File scripts.** `rex do file.js` and `rex do -e` run in a separate VM on the command connection thread.
+- **Host calls are synchronous.** `nex.ui.pick`, `nex.ui.input`, `nex.exec`, `nex.call`, `nex.invoke`, and `nex.wait` block the calling VM until they finish. They do not return promises.
+- **Pickers block.** A picker or input blocks the calling VM while the person answers.
+- **Exec start blocks without detach.** `nex.exec.start(argv, opts)` runs the program before it returns when `detach` is false. Its `wait()` returns the stored result. With `detach: true`, Nex starts the program and returns a handle whose `wait()` returns at once.
+- **Timers belong to file scripts.** `nex.after`, `nex.every`, `nex.sleep`, and `nex.wait` exist in `rex do file.js` and `rex do -e`. They are `undefined` in plugin actions and `rex do <action>`.
+- **Supported host calls.** Unsupported methods throw `Nex does not support ... yet`. See 2.6.
+- **No network API.** There is no `fetch`. Use `nex.exec(["curl", ...])` or a program in `bin/`.
+- **No Node.js modules.** `require` loads JavaScript files. `fs` is a small synchronous file API.
+- **ES2020 values.** QuickJS uses ES2020 `number`. BigInt-specific APIs are outside the plugin contract.
 
-### 1.7 State and files
-
-Plugins keep state in one of these places:
+### 1.8 State and files
 
 | Kind | Location | Example |
 |---|---|---|
 | User config for another tool | the tool's own file | `~/.config/rex/routines.json` |
-| Plugin state | `$XDG_STATE_HOME/<plugin>` (`~/.local/state/<plugin>`) | run records, caches |
-| Plugin temporary files | `$TMPDIR` or `/tmp/<plugin>-…` | one-shot scripts |
+| Plugin state | `$XDG_STATE_HOME/<plugin>` (`~/.local/state/<plugin>`) | run records and caches |
+| Temporary files | `$TMPDIR` or `/tmp/<plugin>-...` | one-shot scripts |
 | Credentials | macOS Keychain | API tokens |
 
-Rules:
+File rules:
 
-- Create directories with `fs.mkdir(path)` before writing.
-- Write files atomically: write `path.tmp`, then `fs.rename(path.tmp, path)`.
-- Keep directories holding personal data private: `mkdir` with mode `700` via `chmod` or a shell call.
-- Prefer the user's tool configuration over a private copy. Read it at use time, not at load time.
-- Use `process.env.HOME` and the XDG variables; do not hard-code `/Users/<name>`.
+- Call `fs.mkdir(path)` before writing into a new folder.
+- Write atomically. Write `path.tmp`, then call `fs.rename(path.tmp, path)`.
+- Keep personal data private. Use mode `700` through `chmod` or a shell call.
+- Read a tool's configuration at use time.
+- Use `process.env.HOME` and the XDG variables.
 
-### 1.8 Long-running work
+### 1.9 Long-running work
 
-An action must return quickly. Two patterns work:
+An action must return quickly. Use one of these patterns for long-running work.
 
-- **Open a pane and let the shell run the command.** Build a layout with a command; the pane stays alive after the action returns:
+Open a pane and let its shell run the command.
 
-  ```js
-  const split = rex.session.new_split({
-    anchor_id: ctx.block_id,
-    direction: "vertical",
-    side: "after",
-    focus: true,
-    layout: rex.layout.block({
-      flavor: "com.superlogical.terminal.shell",
-      options: { cwd: dir, command: ["make", "test"] },
-    }),
-  });
-  return { block_id: split.block_ids[0] };
-  ```
+```js
+const split = nex.session.newSplit({
+  anchorId: ctx.blockId,
+  direction: "vertical",
+  side: "after",
+  focus: true,
+  layout: nex.layout.block({
+    flavor: "com.superlogical.terminal.shell",
+    options: { cwd: dir, command: ["make", "test"] },
+  }),
+});
+return { blockId: split.blockIds[0] };
+```
 
-- **Start a detached process.** Good for watchers and schedulers:
+Start a detached process for a watcher or scheduler.
 
-  ```js
-  rex.exec.start([process.env.SHELL || "/bin/sh", "-c", "exec my-watcher"], {
-    cwd: dir,
-    detach: true,
-  });
-  ```
+```js
+nex.exec.start(
+  [process.env.SHELL || "/bin/sh", "-c", "exec my-watcher"],
+  { cwd: dir, detach: true },
+);
+```
 
-  Write a pid file and check it before starting a second instance.
+Write a pid file and check it before starting a second instance.
 
-### 1.9 Settings, tests and debugging
+### 1.10 Settings, tests, and debugging
 
-- **Reload:** edit the file, then reload plugins in Settings ▸ Plugins (or `rex config reload`). Nex builds a new VM and calls `setup` again.
-- **Logs:** `rex.log("info" | "warn" | "error", message)`. Errors from actions show as toasts and in the log.
-- **Syntax check:** `node --check file.js` for every file.
-- **Load test:** the Rust integration test loads a config folder and reports each plugin's error:
+- **Reload:** edit the file, then reload plugins in Settings ▸ Plugins or run `rex config reload`. Nex creates a new VM and calls `setup` again.
+- **Logs:** call `nex.log("info" | "warn" | "error", message)`. Action errors also show as toasts.
+- **Syntax check:** run `node --check file.js` on every JavaScript file.
+- **Type check:** run `tsc --noEmit` in the plugin project with the settings in 1.5.
+- **Load test:** this Rust test loads a config folder and reports plugin errors.
 
   ```sh
   NEX_LOAD_DIR=$HOME/.config/nex cargo test --manifest-path ext/nex-native/Cargo.toml \
     --lib plugins::tests::load_dir_from_env -- --ignored --nocapture
   ```
 
-  The output has `"errors": []` and each plugin's `error` field.
+  Good output has `"errors": []` and `null` for each plugin `error` field.
 
-- **Unit test helpers in Node.** Pure modules (parsing, formatting, path logic) do not need the `rex` runtime. Stub the globals they use (`global.rex = { … }; global.fs = { … }`) and `require` the file:
+- **Node helper tests:** pure modules can run in Node. Stub their globals.
 
   ```js
   global.fs = { read: () => undefined, exists: () => false };
@@ -256,43 +385,55 @@ An action must return quickly. Two patterns work:
   console.log(pom.parse("/x/pom.xml"));
   ```
 
-- **Run an action from a shell:** `rex do my_action key=value`. Arguments arrive as strings.
-- **Run a script:** `rex do path/to/script.js key=value`, `rex do -e 'code'`. Scripts get timers and `rex.wait`, but no `setup` (see 2.7).
+- **Run an action:** use `rex do my_action key=value`. Nex parses `true` and `false` as booleans and integers as numbers. Other values arrive as strings. A `--flag` argument arrives as `true`. A bare word without `--` and without `=` is a usage error.
+- **Run a script:** use `rex do path/to/script.js key=value` or `rex do -e 'code'`. Scripts have the script-only `nex` API and no setup call. See 2.9.
+
+### 1.11 The bundled OpenCat Video plugin
+
+On macOS, Nex ships one plugin inside its own binary: `opencat-video`. It renders an OpenCat HTML composition to a video with the OpenCat program and plays the video beside the terminal. Users install nothing.
+
+- The code lives in `ext/nex-native/src/plugins/bundled/opencat-video.js`. Nex evaluates it in memory. Its `ctx.dir` names `plugins/opencat-video` as if the folder existed.
+- It needs no `plugins.json` entry. Settings ▸ Plugins lists it as "OpenCat Video". The switch turns it off. The `opencatPath` option points at the OpenCat binary.
+- The action `opencat_video` takes an optional `source`. Without `source`, it renders the pane's `index.html`. With a video path, it opens that video.
+- The action finds OpenCat in this order: the `opencatPath` option, `OPENCAT_PATH`, `NEX_OPENCAT`, `PATH`, then the binary built in the folder beside the Nex source (`../opencat/target/release/opencat`).
+- The action queues `"nex.video"` for the app, which renders it and shows a video panel beside the terminal. See "Clients and queued work" in 2.6. When the panel closes, the app sends `video.panel_closed`. The plugin removes the temporary render folder then.
+- The preview renders at half the composition's size. The export button asks where to save first, then re-renders the composition at its full size into a temporary folder beside the chosen file, moves the result into place, and removes the temporary folder. Cancelling the dialog starts no render.
 
 ---
 
 ## 2. API reference
 
-All names below are globals in every plugin module unless marked otherwise.
+All names below are globals in every plugin module unless marked otherwise. Use `nex` for new code. Section 2.10 describes the retained `rex` interface.
 
 ### 2.1 Globals
 
 | Global | Description |
 |---|---|
 | `module`, `exports`, `require`, `__filename`, `__dirname` | CommonJS. |
-| `fs` | Synchronous file helpers (2.2). |
+| `nex` | The camelCase plugin API. |
+| `rex` | The retained Rex-compatible plugin API. |
+| `fs` | Synchronous file helpers. `nex.fs` is the same object. |
 | `process.env` | Read-only environment variables. Missing names read as `undefined`. |
-| `rex` | The plugin API. |
 
 `require(name)` resolves in this order:
 
-1. `./x`, `../x`, `/abs/x`: relative to the current file, with `.js`, `/init.js`, `/index.js` appended in turn.
-2. `plugins.<id>`: `plugins/<id>/init.js`, `index.js`, `plugins/<id>.js`.
+1. `./x`, `../x`, or `/abs/x`: relative to the current file, with `.js`, `/init.js`, and `/index.js` appended in turn.
+2. `plugins.<id>`: `plugins/<id>/init.js`, `index.js`, then `plugins/<id>.js`.
 3. `plugins/<path>`: `plugins/<path>` with the same suffixes.
-4. A bare name `foo`: the current folder, its `lib/`, its `js/`, then the config folder and its `lib/`/`js/`. A dotted name `a.b` also tries `a/b.js`.
+4. A bare name `foo`: current folder, its `lib/`, its `js/`, then the config folder and its `lib/` and `js/`. A dotted name `a.b` also tries `a/b.js`.
 
-Modules are cached per VM by resolved path.
+Nex caches modules per VM by resolved path.
 
 ### 2.2 `fs`
 
 | Call | Returns |
 |---|---|
-| `fs.read(path)` | File text, or `undefined` when missing/unreadable. |
-| `fs.write(path, text)` | `true`. Makes parent folders. |
-| `fs.append(path, text)` | `true`. Makes parent folders. |
-| `fs.mkdir(path)` | `true`. Makes all parent folders. |
-| `fs.remove(path)` | `true`. Removes a file or folder tree; missing is fine. |
-| `fs.rename(from, to)` | `true`. Makes the target's parent folders. |
+| `fs.read(path)` | File text, or `undefined` when missing or unreadable. |
+| `fs.write(path, text)` | `true`. Creates parent folders. |
+| `fs.append(path, text)` | `true`. Creates parent folders. |
+| `fs.mkdir(path)` | `true`. Creates all parent folders. |
+| `fs.remove(path)` | `true`. Removes a file or folder tree. Missing paths are fine. |
+| `fs.rename(from, to)` | `true`. Creates target parent folders. |
 | `fs.list(path)` | Sorted file names, or `[]` when missing. |
 | `fs.exists(path)` | Boolean. |
 | `fs.isDir(path)` | Boolean. |
@@ -300,194 +441,261 @@ Modules are cached per VM by resolved path.
 
 Write failures throw an `Error`.
 
-### 2.3 Registration and logging
+### 2.3 Registration, logging, and invocation
 
 | Call | Description |
 |---|---|
-| `rex.action(spec)` | Registers an action (see 1.3). Throws on a spec without `name` or `run`. A later action with the same name replaces the earlier one. |
-| `rex.bind(key, target)` | Binds a key to an action name or function. |
-| `rex.log(level, message)` | Logs at `"info"`, `"warn"` or `"error"`. |
-| `rex.version`, `rex.app` | `"1.0.1"`, `"nex"`. |
-| `rex.stop(code)` | Ends the current action or script. See 2.7 for script rules. |
-| `rex.invoke(name, args)` | Runs an action by name. Inside an action it calls that action's `run` directly; in a script it asks the app. Returns the action's value; throws on error. |
+| `nex.action(spec)` | Registers an action. Throws when `name` or `run` is missing. A later action with the same name replaces the earlier action. |
+| `nex.bind(key, target)` | Binds a key to an action name or function. |
+| `nex.log(level, message)` | Logs at `"info"`, `"warn"`, or `"error"`. |
+| `nex.version`, `nex.app` | `"1.0.1"` and `"nex"`. |
+| `nex.stop(code)` | Ends the current action or script. |
+| `nex.invoke(name, args)` | Runs an action by name. Local actions run directly. A script asks the app. Throws on action errors. |
+| `nex.servers()` | Returns `[]`. |
+| `nex.server(label)` | Always throws because Nex has one server. |
+
+`nex.invoke` preserves the action result. An action that returns `undefined` gives `undefined` for a local call and `null` through the app. Inside an action, `nex.args` and context fields switch to the inner action. They return to the outer action in a `finally` path.
 
 ### 2.4 JSON
 
 | Call | Description |
 |---|---|
-| `rex.json.encode(value)` | JSON text. |
-| `rex.json.decode(text)` | Value. Throws on bad JSON. |
+| `nex.json.encode(value)` | JSON text. Throws for a function or non-JSON value. |
+| `nex.json.decode(text)` | Decoded JSON value. Throws for invalid JSON. |
+
+JSON functions do not rename keys. Your JSON data stays unchanged.
 
 ### 2.5 UI
 
-#### `rex.ui.pick(opts)`
+#### `nex.ui.pick(options)`
 
-Shows a Command Palette picker. Returns the chosen item or `undefined` when cancelled.
+This call shows a Command Palette picker. It returns `undefined` when cancelled.
 
 | Option | Description |
 |---|---|
 | `title` | Picker title. |
-| `placeholder` | Text field placeholder. |
-| `items` | Items: strings, or objects `{ id, value?, title, subtitle?, description? }`. `id` and `value` (default `id`) are returned as given. `description` is accepted as a subtitle alias. |
-| `value` | Initial text in the filter field. |
-| `multiple` | Ask for several items. The answer is an array. The palette currently answers one item per pick, so the array has one entry. |
-| `allow_other` | Typed text is an answer too. Entering text and choosing it returns `{ text: "…" }` (not wrapped in an array even with `multiple`). |
+| `placeholder` | Filter field placeholder. |
+| `items` | Strings, or objects `{ id, title?, subtitle?, description? }`. |
+| `value` | Initial filter text. |
+| `multiple` | Returns an array of one selected value. |
+| `allowOther` | Adds typed text as an answer. |
 
-#### `rex.ui.input(opts)`
+The picker returns the actual `id` value. A string item returns that string. An item object returns its `id` with the same type. With `multiple: true`, it returns an array with one value. With `allowOther: true`, typed text returns `{ text: "..." }`. Typed text is never wrapped in an array. The picker ignores an item's `value` property and uses `id`.
 
-Shows a single text field. Returns the text or `undefined` when cancelled.
+#### `nex.ui.input(options)`
+
+This call shows one text field. It returns the text or `undefined` when cancelled.
 
 | Option | Description |
 |---|---|
-| `title` / `prompt` | Prompt text. |
+| `title` or `prompt` | Prompt text. |
 | `placeholder` | Placeholder. |
-| `value` / `default` | Initial text. |
+| `value` or `default` | Initial text. |
 
-### 2.6 Rex calls
+### 2.6 Host calls
 
-`rex.call(method, params)` asks the app to do something. `rex.session.<method>(params)` is the same with `session_id` filled from the current action's `ctx`; in a script, pass `session_id` explicitly.
+`nex.call(method, params)` asks the app to perform a supported operation. The method name and fields use camelCase. `nex.session.<method>(params)` does the same and fills `sessionId` from `nex.sessionId` when the field is absent. In a script, pass `sessionId` explicitly.
 
-`rex.call("session.attach")` and `rex.call("session.detach")` return `{}`: every session is already reachable. Any other unknown method throws `Nex does not support <method> yet`.
+`nex.session` has an enumerable method for every supported session operation. Use `Object.keys(nex.session)` to list them.
 
-IDs in replies arrive as strings (`session_id`, `block_id`, `window_id`, `layer_id`, `block_ids`, …). Accept them as opaque values and pass them back unchanged.
+The mapper changes only known protocol fields. It does not rename user data in action arguments, action results, JSON, picker items, or arbitrary object fields. It preserves `null`, arrays, the order of data, and the runtime type of picker ids.
 
-#### Sessions, tabs and panes
+Host ids arrive as strings, including `sessionId`, `windowId`, `blockId`, `layerId`, and the `...Ids` arrays. Inputs accept strings or numbers. Treat returned ids as opaque strings and pass them back unchanged.
+
+The main field mappings are:
+
+| `nex` input | Host wire field |
+|---|---|
+| `sessionId` | `session_id` |
+| `windowId` | `window_id` |
+| `blockId` | `block_id` |
+| `anchorId` | `anchor_id` |
+| `anchorBlockId` | `anchor_block_id` |
+| `layerId` | `layer_id` |
+| `windowLabel` | `window_label` |
+| `initialWindows` | `initial_windows` |
+| layout `initialInput` | `initial_input` |
+| layout `exit.onCompletion` | `exit.on_completion` |
+| picker `allowOther` | `allow_other` |
+| exec `timedOut` | `timed_out` |
+
+Responses use camelCase for `sessionId`, `windowId`, `blockId`, `layerId`, `clientId`, `activeWindowId`, `windowIds`, `blockIds`, `focusedBlockId`, `creatorName`, and `effectiveApp`.
+
+#### Sessions, tabs, and panes
 
 | Method | Parameters | Returns |
 |---|---|---|
-| `session.list` | — | `{ sessions: [{ session_id, label, window_ids, active_window_id }] }` |
-| `session.view` | `{ session_id? , block_id? }` | `{ session_id, label, active_window_id, window_id, windows: [Window] }` |
-| `session.create` | `{ label, initial_windows: [{ window_label, layout }] }` | `{ session_id, window_id, window_ids, block_ids }` |
-| `session.new_window` | `{ session_id, window_label?, focus?, layout }` | `{ window_id, block_ids }` |
-| `session.new_split` | `{ anchor_id?, session_id?, direction, side, focus?, ratio?, layout }` | `{ block_ids }` (one pane) |
-| `session.close_window` | `{ session_id?, window_id }` | `{}` |
-| `session.focus_block` | `{ block_id }` | `{}` |
-| `session.set_block_label` | `{ block_id, label }` | `{}` |
-| `session.select` | `{ session_id, window_id? }` | `{}` |
-| `session.list_blocks` | `{ session_id? }` | `{ blocks: [Block] }` |
-| `session.describe_block` | `{ block_id }` | `{ block: Block }` |
+| `nex.session.list()` | none | `{ sessions: [{ sessionId, label, windowIds, activeWindowId }] }` |
+| `nex.session.view(params)` | `{ sessionId?, blockId? }` | `{ sessionId, label, activeWindowId, windowId, windows }` |
+| `nex.session.create(params)` | `{ label?, initialWindows?: [{ windowLabel?, layout? }] }` | `{ sessionId, windowId, windowIds, blockIds }` |
+| `nex.session.newWindow(params)` | `{ sessionId?, windowLabel?, focus?, layout }` | `{ windowId, blockIds }` |
+| `nex.session.newSplit(params)` | `{ sessionId?, anchorId?, direction, side, focus?, ratio?, layout }` | `{ blockIds }` with one pane |
+| `nex.session.closeWindow(params)` | `{ sessionId?, windowId }` | `{}` |
+| `nex.session.focusBlock(params)` | `{ blockId }` | `{}` |
+| `nex.session.setBlockLabel(params)` | `{ blockId, label }` | `{}` |
+| `nex.session.select(params)` | `{ sessionId, windowId? }` | `{}` |
+| `nex.session.listBlocks(params)` | `{ sessionId? }` | `{ blocks }` |
+| `nex.session.describeBlock(params)` | `{ blockId }` | `{ block }` |
 
-`Window`: `{ window_id, label, focused_block_id, layers: [Layer] }`.
+`Window` has `{ windowId, label, focusedBlockId, layers }`. `label` may be `null` when the tab uses its automatic title.
 
-`Layer`: `{ layer_id, kind: "tiled" | "floating", blocks: [Block], state?: "normal" | "minimized", bounds?: [x, y, width, height] }`.
+`Layer` has `{ layerId, kind: "tiled" | "floating", blocks, state?, bounds? }`.
 
-`Block`: `{ block_id, window_id, layer_id, session_id, label, title, focused, placed, creator_name, placement: "placed" | "detached", owner }`.
+`Block` has `{ blockId, windowId, layerId, sessionId, label, title, focused, placed, creatorName, placement, owner }`.
 
-`direction` names the axis of the cut: `"vertical"` puts the new pane below the anchor, `"horizontal"` puts it to the right. `side: "before"` puts it above or left. `ratio` is the share the anchor keeps (0.1–0.9).
+`direction` names the cut axis. `"vertical"` puts a new pane below the anchor. `"horizontal"` puts it to the right. `side: "before"` puts it above or left. `ratio` is the share the anchor keeps and is clamped to 0.1 through 0.9.
 
 #### Floating panes and moving blocks
 
 | Method | Parameters | Returns |
 |---|---|---|
-| `session.new_layer` | `{ anchor_id?, window_id?, bounds?, focus?, layout }` | `{ layer_id, block_ids }` |
-| `session.float_block` | `{ block_id, bounds? }` | `{ layer_id, block_ids }` |
-| `session.set_layer_state` | `{ layer_id, state: "normal" \| "minimized" }` | `{}` |
-| `session.close_layer` | `{ layer_id }` | `{}` |
-| `session.move_block` | `{ block_id, anchor_block_id, direction, side }` | `{}` |
-| `session.new_block` | `{ session_id?, scope?, …Layout }` | `{ block_id }` (hidden pane, place it with `move_block`) |
-| `session.detach_block` | `{ block_id }` | `{}` |
-| `block.close` | `{ block_id }` (via `rex.call`) | `{}` |
+| `nex.session.newLayer(params)` | `{ sessionId?, anchorId?, windowId?, bounds?, focus?, layout }` | `{ layerId, blockIds }` |
+| `nex.session.floatBlock(params)` | `{ blockId, bounds? }` | `{ layerId, blockIds }` |
+| `nex.session.setLayerState(params)` | `{ layerId, state: "normal" \| "minimized" }` | `{}` |
+| `nex.session.closeLayer(params)` | `{ layerId }` | `{}` |
+| `nex.session.moveBlock(params)` | `{ blockId, anchorBlockId, direction, side }` | `{}` |
+| `nex.session.newBlock(params)` | `{ sessionId?, scope?, ...layout }` | `{ blockId }` for a hidden pane |
+| `nex.session.detachBlock(params)` | `{ blockId }` | `{}` |
+| `nex.call("block.close", params)` | `{ blockId }` | `{}` |
 
-`bounds` is `[x, y, width, height]` as fractions of the tab, or `{ x, y, width, height }`.
+`bounds` is `[x, y, width, height]` in fractions of the tab, or `{ x, y, width, height }`. `moveBlock` also accepts `anchorId` as an alias for `anchorBlockId`.
+
+Use `moveBlock` to place a hidden pane. A floating layer holds one pane on Nex.
 
 #### Layouts
 
-`rex.layout.block(opts)` returns the layout object for a new pane:
+`nex.layout.block(options)` returns a layout object for a new pane.
 
 ```js
-rex.layout.block({
-  label: "build",                        // pane label
+const layout = nex.layout.block({
+  label: "build",
   options: {
-    cwd: "/path",                        // pane folder
-    command: ["make", "test"],           // array or string; typed into the new shell
-    exit: { on_completion: true },       // close the pane when the command ends
-    initial_input: "echo hi\n",          // or raw text typed into the pane
+    cwd: "/path",
+    command: ["make", "test"],
+    exit: { onCompletion: true },
+    initialInput: "echo hi\n",
   },
-})
+});
 ```
 
-Nex opens the pane with the shell and types the command into it. The command therefore runs with the person's `PATH`, and the shell stays after it ends unless `exit.on_completion` is true.
+Nex opens the pane with a shell and types the command into that shell. The command uses the person's `PATH`. The shell stays after the command unless `exit.onCompletion` is true. `nex.layout.block` accepts the same nesting as the host, including `{ block: { ... } }`.
 
-#### Blocks (`rex.block.call`)
+#### Blocks
 
-`rex.block.call(creator, method, args)` calls a method of a pane. `creator` is `"com.superlogical.terminal"`. `args.block_id` defaults to the current action's pane; `args.session_id` is optional. In a script there is no default, so pass `block_id`.
+`nex.block.call(creator, method, args)` calls a method on one pane. Use `"com.superlogical.terminal"` as `creator`. `args.blockId` defaults to the current action pane. `args.sessionId` is optional. In a script, pass `blockId`.
 
 | Method | Extra parameters | Returns |
 |---|---|---|
-| `process` | — | `{ foreground: { cwd, command, name, pid } }` |
-| `pwd` | — | `{ path, pwd }` |
-| `title` | — | `{ title }` |
-| `program_status` | — | `{ records: [{ app, effective_app, state, msg }] }` |
-| `list_dir` | `{ path?, files?, limit? }` | `{ status: "ok", path, entries: [{ name, file, size }], truncated }` or `{ status: "not_found", path }` |
-| `download_begin` | `{ path }` | `{ path, name, size }` (the file to copy: its full path and size) |
+| `process` | none | `{ foreground: { cwd, command, name, pid } }` |
+| `pwd` | none | `{ path, pwd }` |
+| `title` | none | `{ title }` |
+| `programStatus` | none | `{ records: [{ app, effectiveApp, state, msg }] }` |
+| `listDir` | `{ path?, files?, limit? }` | `{ status: "ok", path, entries: [{ name, file, size }], truncated }` or `{ status: "not_found", path }` |
+| `downloadBegin` | `{ path }` | `{ path, name, size }` with the file's full path |
 
-Text in a pane is not readable through `rex.block.call` on Nex: there is no `block.text` method. A plugin that needs terminal output can run a program that writes a file, or use the app's `rex` command.
+`nex.call("block.method", { method, blockId, ... })` uses the same camelCase method names. This API cannot read pane text. To get terminal output, run a program that writes a file.
 
 #### Clients and queued work
 
 | Call | Description |
 |---|---|
-| `rex.call("client.list")` | `{ clients: [{ client_id: "nex", info: { kind: "app", name: "Nex" } }] }` |
-| `rex.call("client.perform", { action: "session.select", args })` | Shows a tab, same as `session.select`. |
-| `rex.client.queue(name, args)` | Runs an app action after the current action returns. Only `"session.select"` is supported. Inside an action only; dropped if the action throws. |
+| `nex.client.list()` | Returns `{ clients: [{ clientId: "nex", info: { kind: "app", name: "Nex" } }] }`. |
+| `nex.client.perform({ action: "session.select", args })` | Shows a tab. |
+| `nex.client.queue("session.select", args)` | Runs an app action after the current action returns. |
+| `nex.client.queue("nex.video", args)` | Opens a video panel beside the terminal. The bundled `opencat-video` plugin queues it. |
 
-#### Not available on Nex
+`nex.client.queue` works only inside an action. Nex drops queued work when an action throws. Nex supports `"session.select"` and `"nex.video"` as queued actions. `nex.video` takes `{ op: "open", window_id, kind, title, name?, source, out?, cwd?, argv?, env? }`. `kind: "render"` runs `argv` to render `source` into `out`. `kind: "video"` plays `source`. The arguments keep their keys unchanged.
 
-- `rex.servers()` returns `[]`; `rex.server(label)` throws. Nex runs one server.
-- `session.attach` / `session.detach` are no-ops.
+#### Unsupported calls
 
-### 2.7 Running programs: `rex.exec`
+- `nex.servers()` returns `[]` and `nex.server(label)` throws.
+- `session.attach` and `session.detach` return `{}`.
+- An unknown method throws `Nex does not support <method> yet`.
+
+### 2.7 Running programs: `nex.exec`
 
 ```js
-const r = rex.exec(["git", "-C", dir, "status", "--porcelain"], { timeout: 10 });
-// { ok, code, stdout, stderr, timed_out }
+const result = nex.exec(
+  ["git", "-C", dir, "status", "--porcelain"],
+  { timeout: 10 },
+);
 ```
 
-- `argv` is an array of strings, or a string (run by `/bin/sh -c`; `cmd /C` on Windows).
-- If `argv[0]` is `rex` or a path ending in `/rex`, Nex answers a few commands itself (`ls`, `new`, `window new`, `version`) and turns the rest into `rex …` on the PATH of the child. A plugin can call another plugin's action with `rex do <action>` through `rex.exec`.
-- A spawn failure throws (no such program). A non-zero exit or a timeout does not throw: check `r.ok`; on timeout `timed_out` is `true` and `stderr` ends with `timed out`; `code` is `null` when killed by a signal.
-- `stdout`/`stderr` are strings decoded as UTF-8 with lossy replacement.
+The result has `{ ok, code, stdout, stderr, timedOut }`.
 
-Options: `cwd` (folder), `env` (object merged into the environment; `false` or `null` unsets), `stdin` (string), `timeout` (seconds).
+- `argv` is an array of strings or one string. A string runs through `/bin/sh -c` on Unix and `cmd /C` on Windows.
+- If `argv[0]` is `rex` or a path ending in `/rex`, Nex handles `ls`, `new`, `window new`, and `version` itself. It passes other commands to `rex ...` on the child's `PATH`. This lets a plugin run another action through `rex do <action>`.
+- A spawn failure throws. A non-zero exit or timeout returns a result. Check `result.ok`.
+- On timeout, `timedOut` is `true`, `stderr` ends with `timed out`, and `code` can be `null`.
+- `stdout` and `stderr` are UTF-8 strings decoded with replacement for invalid bytes.
 
-`rex.exec.start(argv, opts)` returns `{ wait() }`. Without `detach`, `wait()` returns the same result as `rex.exec`. With `detach: true`, Nex starts the program with no stdin and drops its output; `wait()` returns `{ ok: true, code: null, stdout: "", stderr: "", timed_out: false }` at once.
+Options are `cwd`, `env`, `stdin`, and `timeout` in seconds. `env` merges into the child environment. A `false` or `null` value removes that variable. Environment keys and values stay unchanged. Nex converts non-string JSON values to text for the child environment.
 
-### 2.8 Events: `rex.on`
+`nex.exec.start(argv, options)` returns `{ wait() }`. Without `detach`, Nex runs the program before `start` returns, and `wait()` returns the stored result. With `detach: true`, Nex starts the program with no input and drops its output. `wait()` returns `{ ok: true, code: null, stdout: "", stderr: "", timedOut: false }` at once.
 
-`rex.on(event, handler)` calls `handler(ctx, data)` when the app sends an event. It returns `{ cancel() }`. A handler that throws is logged and does not stop other handlers.
+### 2.8 Events
 
-| Event | `ctx` | `data` |
+`nex.on(event, handler)` calls `handler(context, data)` when the app sends an event. It returns `{ cancel() }`. A handler error goes to the log and does not stop other handlers.
+
+Use camelCase event names. Both flat names and dotted names are available.
+
+| Event | `context` | `data` |
 |---|---|---|
-| `terminal.title_changed` | `{ session_id, window_id, block_id }` | `{ title, owner: { pid } }` |
-| `terminal.pwd_changed` | same | `{ pwd, owner: { pid } }` |
-| `terminal.process_changed` | same | `{ foreground: { cwd, command, name, pid } }` |
-| `session_created` | `{ session_id }` | `{ session_id }` |
-| `client_changed` | `{ session_id }` | `{ client_id: "nex", session_id, window_id }` |
+| `terminalTitleChanged` or `terminal.titleChanged` | `{ sessionId, windowId, blockId }` | `{ title, owner: { pid } }` |
+| `terminalPwdChanged` or `terminal.pwdChanged` | same | `{ pwd, owner: { pid } }` |
+| `terminalProcessChanged` or `terminal.processChanged` | same | `{ foreground: { cwd, command, name, pid } }` |
+| `sessionCreated` | `{ sessionId }` | `{ sessionId }` |
+| `clientChanged` | `{ sessionId }` | `{ clientId: "nex", sessionId, windowId }` |
+| `video.panel_closed` | `{}` | `{ out }`, the render file the closed panel played |
 
-Events arrive on the plugin thread between actions. Handlers must return quickly; they can be called for every title or folder change in every pane.
+Events arrive on the plugin thread between actions. A handler must return quickly. The handler receives the event context and data as its two arguments.
 
-### 2.9 Scripts only (`rex do`)
+### 2.9 Scripts
 
-`rex do file.js key=value`, `rex do -e 'code'` and `rex do <action>` run JavaScript in a VM with the `rex` API, but without `setup`:
+`rex do file.js key=value` and `rex do -e 'code'` run a file script in a separate VM on the connection thread. A file script does not run setup. It has the same `nex` calls and these script-only members:
 
-- `rex.args`: the `key=value` pairs as strings; keys without `=` are `true`.
-- `rex.block_id`: the pane the script runs for, if any. `rex.session_id` and `rex.client_id` are `undefined`.
-- `rex.sleep(seconds)`: blocks the script.
-- `rex.after(seconds, fn)`, `rex.every(seconds, fn)`: timers. The script keeps running until all timers and event handlers finish or `rex.stop(code)` ends it.
-- `rex.wait(event, filter?, timeout?)`: waits for an event whose fields (in `data` or `ctx`) match `filter`. Returns the event data, or `undefined` on timeout or when the script is ended.
-- `rex.stop(code)`: ends the script. Code 0 makes the command exit 0; another code exits with it.
-- The script's return value (and what `rex do` prints) is JSON.
+- `nex.args`: the parsed script arguments. `true` and `false` become booleans, integers become numbers, and other values become strings. A `--flag` argument becomes `true`.
+- `nex.blockId`: the pane for the script, or `null`. `nex.sessionId`, `nex.windowId`, `nex.clientId`, `nex.origin`, and `nex.cwd` are `undefined`.
+- `nex.sleep(seconds)`: blocks the script.
+- `nex.after(seconds, callback)` and `nex.every(seconds, callback)`: timers with `cancel()` handles. The script runs until all timers and event handlers finish or `nex.stop(code)` ends it.
+- `nex.wait(event, filter?, timeout?)`: waits for an event whose camelCase fields in `data` or `context` match `filter`. It returns camelCase event data. It returns `undefined` on timeout or when the script ends. A number in the second argument is the timeout in seconds.
+- `nex.stop(code)`: ends the script. Code `0` exits successfully. Other codes become the command exit code.
 
-A script's `rex.log` lines print as `rex do` runs.
+The script return value and `rex do` output are JSON. `nex.log` lines print as the script runs.
 
-### 2.10 Host limits summary
+`rex do <action> key=value` invokes a registered action in the plugin VM. Nex parses its arguments with the same rules. The action receives `origin: "rex do"` and can read the parsed values from `args` or `nex.args`.
 
-| Rex API | On Nex |
+The same script API is available on `rex` with its original names and fields: `rex.args`, `rex.block_id`, `rex.sleep`, `rex.after`, `rex.every`, `rex.wait`, and `rex.stop`.
+
+### 2.10 Retained `rex` API
+
+The global `rex` interface remains for existing plugins and the `rex` command. Its method names, parameters, results, options, and event names keep their Rex-compatible `snake_case` shape. The host mapping is the same one used by `nex`.
+
+| `nex` | Retained `rex` |
 |---|---|
-| Actions, binds, pickers, input, layouts, sessions, tabs, splits, floats, `block.call` (`process`, `pwd`, `title`, `program_status`, `list_dir`, `download_begin`), `exec`, events, `invoke`, `stop` | Supported |
-| Multiple clients | One: the Nex app (`client_id: 1`) |
-| Remote servers | None (`rex.servers()` is empty) |
-| Floating panes | Supported, one pane per floating layer |
-| `session.attach` / `session.detach` | No-op |
+| `nex.action(spec)` | `rex.action(spec)` with snake_case `run` context and `rex.args` |
+| `nex.bind(key, target)` | `rex.bind(key, target)` |
+| `nex.ui.pick({ allowOther })` | `rex.ui.pick({ allow_other })` |
+| `nex.session.newSplit(params)` | `rex.session.new_split(params)` |
+| `nex.session.listBlocks(params)` | `rex.session.list_blocks(params)` |
+| `nex.call("session.newSplit", params)` | `rex.call("session.new_split", params)` |
+| `nex.block.call(creator, "programStatus", args)` | `rex.block.call(creator, "program_status", args)` |
+| `nex.exec.start(argv, options).wait().timedOut` | `rex.exec.start(argv, options).wait().timed_out` |
+| `nex.on("terminalTitleChanged", handler)` | `rex.on("terminal.title_changed", handler)` |
 
-If you need something missing here, add the host call in `ext/nex-native/src/plugins/mod.rs`, answer it in `answer()` in `src/state/plugins.ts`, and map the method in `rex.js`.
+`rex.call` accepts the original Rex method names. `rex.session` keeps its original behavior and fills `session_id` from the active action. `rex` results, events, errors, cancellation, `STOP`, and queued work keep their original semantics.
+
+The command-line interface keeps its Rex-compatible JSON. `nex.json` also keeps action and user data unchanged. Only known host protocol fields cross the mapping boundary.
+
+### 2.11 Host limits summary
+
+| Area | Nex behavior |
+|---|---|
+| Actions, binds, pickers, input, layouts, sessions, tabs, splits, floating panes, block calls, exec, events, invoke, stop | Supported |
+| Clients | One, the Nex app. The action context uses `clientId: "1"`. The client list uses `clientId: "nex"`. |
+| Remote servers | None. `servers()` is empty and `server()` throws. |
+| Floating panes | Supported. Each floating layer holds one pane. |
+| `session.attach` and `session.detach` | Supported as no-ops. |
+| String IDs | Host results arrive as strings. Inputs also accept numbers without changing plugin data. |
+
+To add a host operation, add the call in `ext/nex-native/src/plugins/mod.rs`, answer it in `answer()` in `src/state/plugins.ts`, and map both its fields and its supported method name in `ext/nex-native/src/plugins/rex.js`.

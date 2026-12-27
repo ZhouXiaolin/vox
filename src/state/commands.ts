@@ -14,6 +14,7 @@ import { DEFAULT_FONT_SIZE, setSetting, settings, type SuperKey } from "./settin
 import { showToast } from "./toasts";
 import { appVersion, canInstallUpdate, checkForUpdates, installUpdate } from "./updates";
 import { requestClosePane, requestCloseSession, requestCloseTab } from "./closing";
+import { startNewSession, startNewTab } from "./agentLaunch";
 import { shellChoices } from "./shell";
 import { setSidebarVisible, sidebarOpen, toggleSidebar } from "../workspace/Sidebar";
 import { pluginActions, pluginState, reloadPlugins, runPluginAction } from "./plugins";
@@ -127,14 +128,14 @@ export const commands: Command[] = [
   { id: "app.changeShortcut", title: "Change Shortcut...", group: "App", palette: true, run: () => openSettings("shortcuts") },
   { id: "app.reloadPlugins", title: "Reload Plugins", group: "App", palette: true, keywords: "rex js init.js", run: () => reloadPlugins() },
   // Session
-  { id: "session.new", title: "New Session", group: "Session", mac: ["cmd+shift+n"], other: ["ctrl+shift+n"], palette: true, run: () => A.newSession() },
+  { id: "session.new", title: "New Session", group: "Session", mac: ["cmd+shift+n"], other: ["ctrl+shift+n"], palette: true, run: () => startNewSession() },
   { id: "session.change", title: "Change Session...", group: "Session", mac: ["cmd+k"], other: ["ctrl+shift+k"], palette: true, page: true, keywords: "switch", run: () => overlay.set({ kind: "switcher" }) },
   { id: "session.next", title: "Next Session", group: "Session", other: ["ctrl+alt+pagedown"], palette: true, enabled: () => sessions().length > 1, run: () => currentSessionId.set(A.adjacentSession(1)) },
   { id: "session.previous", title: "Previous Session", group: "Session", other: ["ctrl+alt+pageup"], palette: true, enabled: () => sessions().length > 1, run: () => currentSessionId.set(A.adjacentSession(-1)) },
   { id: "session.rename", title: "Rename Session", group: "Session", palette: true, page: true, enabled: () => !!currentSession(), run: () => openPalette({ kind: "renameSession", session: currentSession()!.id }) },
   { id: "session.close", title: "Close Session", group: "Session", palette: true, enabled: () => !!currentSession(), run: () => requestCloseSession(currentSession()!.id) },
   // Tab
-  { id: "tab.new", title: "New Tab", group: "Tab", mac: ["cmd+t"], other: ["ctrl+shift+t"], palette: true, run: () => A.newTab() },
+  { id: "tab.new", title: "New Tab", group: "Tab", mac: ["cmd+t"], other: ["ctrl+shift+t"], palette: true, run: () => startNewTab() },
   { id: "tab.close", title: "Close Tab", group: "Tab", mac: ["cmd+alt+w"], other: ["ctrl+alt+shift+w"], palette: true, enabled: () => !!currentTab(), run: () => requestCloseTab(currentTab()!.id) },
   { id: "tab.newWithShell", title: "New Tab with Shell...", group: "Tab", palette: true, page: true, keywords: "powershell pwsh nushell nu cmd wsl linux profile", enabled: () => shellChoices().length > 0, run: () => openPalette({ kind: "newTabShell" }) },
   { id: "tab.closeOthers", title: "Close Other Tabs", group: "Tab", palette: true, enabled: () => (currentSession()?.tabs.length ?? 0) > 1, run: () => closeOtherTabs() },

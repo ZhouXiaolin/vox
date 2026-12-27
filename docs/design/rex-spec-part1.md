@@ -484,7 +484,6 @@ Items:
 - **No GUI Overrides Yet** (disabled, grey; a status line)
 - —
 - **Copy Configuration File Path** (enabled)
-- **Copy Shortcuts as Lua** (disabled)
 - —
 - **Reset All...** (disabled)
 
@@ -792,7 +791,7 @@ Title "Developer".
 ## 27. Behaviors implied
 - **Navigation:** the Settings detail area is a navigation stack. Disclosure rows push sub-pages (Tabs, Panes, Advanced Font Settings, status pages). Back/forward chevrons in the toolbar pill navigate history. The sidebar selection stays on the parent category.
 - **Inactive/key-loss state:** when a popover (font picker) is open, all toggles in the window turn grey (`#5A5E63` track), pop-up values grey out, and the accent is removed. Implementers should support a `controlActiveState` dimmed rendering.
-- **Disabled states:** Weight is disabled for fixed-weight fonts. "Revert..." is disabled until edits are made. In the "…" menu, "Copy Shortcuts as Lua" and "Reset All..." are disabled when no GUI overrides exist. "Add Origin" stays dim until there is input. Pane header float/zoom/close are disabled with a single pane.
+- **Disabled states:** Weight is disabled for fixed-weight fonts. "Revert..." is disabled until edits are made. In the "…" menu, "Reset All..." is disabled when no GUI overrides exist. "Add Origin" stays dim until there is input. Pane header float/zoom/close are disabled with a single pane.
 - **Conditional rows:** the Sound row appears only when Play sound is ON (Working has neither). The Update Channel subtitle changes per channel. "Show/Hide Details" expands inline rows. The Reverse palette row appears only in the light theme editor.
 - **Live previews:** the typography/cursor/selection preview wells re-render with current settings, the cursor preview blinks, and the theme editor "Preview" toggle applies colors live.
 - **Tile pickers:** selection is shown by a 2 pt accent ring with a 1 pt gap. Labels bold when selected.
@@ -1026,7 +1025,7 @@ Keys are proposed names (dot-namespaced). Defaults are the values shown in the s
 ### shortcuts
 | Key | Type | Notes |
 |---|---|---|
-| shortcuts.<action> | key-chord[] | See the §20.4 table for all actions and defaults. GUI-recorded overrides take priority over the file config. Menu: Copy Configuration File Path, Copy Shortcuts as Lua, Reset All... |
+| shortcuts.<action> | key-chord[] | See the §20.4 table for all actions and defaults. GUI-recorded overrides take priority over the file config. Menu: Copy Configuration File Path, Reset All... |
 | shortcuts.goToTab[index] | read-only | index 1–8 → ⌘1–⌘8, index -1 → ⌘9 |
 | shortcuts.sendKey[key] | read-only | ctrl+u ← ⌘⌫, ctrl+a ← ⌘←, ctrl+e ← ⌘→, alt+b ← ⌥←, alt+f ← ⌥→ |
 

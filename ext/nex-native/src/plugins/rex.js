@@ -194,9 +194,11 @@ const calls = {
   "block.method": "block_method",
 };
 
+const sessionNoops = new Set(["session.attach", "session.detach"]);
+
 rex.call = function (method, params) {
   // A script reaches every session already.
-  if (method === "session.attach" || method === "session.detach") return {};
+  if (sessionNoops.has(method)) return {};
   const kind = calls[method];
   if (!kind) throw new Error("Nex does not support " + String(method) + " yet");
   return hostValue(kind, params);
@@ -505,6 +507,11 @@ function __nex_script(args, block_id) {
     if (got) return got;
     return undefined;
   };
+  nex.after = rex.after;
+  nex.every = rex.every;
+  nex.sleep = rex.sleep;
+  nex.wait = scriptWait;
+  nexState = { args: rex.args, context: { blockId: rex.block_id } };
 }
 
 // After the script's body: runs its timers, soonest first, until none is left.
@@ -730,4 +737,258 @@ function __nex_setup(id, dir, options) {
   }
 }
 
+function isRecord(value) {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+function owns(value, name) {
+  return value !== null && value !== undefined && Object.prototype.hasOwnProperty.call(value, name);
+}
+
+const toWireFields = {
+  sessionId: "session_id",
+  windowId: "window_id",
+  blockId: "block_id",
+  anchorId: "anchor_id",
+  anchorBlockId: "anchor_block_id",
+  layerId: "layer_id",
+  clientId: "client_id",
+  windowLabel: "window_label",
+  initialWindows: "initial_windows",
+  initialInput: "initial_input",
+  onCompletion: "on_completion",
+};
+
+const toWireChildren = new Set(["initialWindows", "initial_windows", "layout", "block", "options", "exit"]);
+
+const protocolFields = {
+  session_id: "sessionId",
+  window_id: "windowId",
+  block_id: "blockId",
+  layer_id: "layerId",
+  client_id: "clientId",
+  active_window_id: "activeWindowId",
+  window_ids: "windowIds",
+  block_ids: "blockIds",
+  focused_block_id: "focusedBlockId",
+  creator_name: "creatorName",
+  effective_app: "effectiveApp",
+  timed_out: "timedOut",
+};
+
+const protocolChildren = new Set(["windows", "layers", "blocks", "block", "sessions", "clients", "records", "foreground", "owner", "entries"]);
+
+function mapKnown(value, fields, children) {
+  if (Array.isArray(value)) return value.map(function (item) { return mapKnown(item, fields, children); });
+  if (!isRecord(value)) return value;
+  const out = {};
+  for (const key in value) {
+    if (!owns(value, key)) continue;
+    const mapped = owns(fields, key) ? fields[key] : key;
+    out[mapped] = children && children.has(key) ? mapKnown(value[key], fields, children) : value[key];
+  }
+  return out;
+}
+
+function protocolFromWire(value) {
+  return mapKnown(value, protocolFields, protocolChildren);
+}
+
+const blockMethodFields = {
+  programStatus: "program_status",
+  listDir: "list_dir",
+  downloadBegin: "download_begin",
+};
+
+function blockMethodName(method) {
+  return owns(blockMethodFields, method) ? blockMethodFields[method] : method;
+}
+
+function paramsToWire(method, params) {
+  const out = mapKnown(params === undefined || params === null ? {} : params, toWireFields, toWireChildren);
+  if (!isRecord(out)) return out;
+  if (method === "block.method" && owns(out, "method")) out.method = blockMethodName(out.method);
+  if (method === "client.perform" && owns(out, "args") && isRecord(out.args)) out.args = paramsToWire("session.select", out.args);
+  return out;
+}
+
+function camelMethodName(name) {
+  return name.replace(/_([a-z])/g, function (_, letter) {
+    return letter.toUpperCase();
+  });
+}
+
+const eventNames = {
+  terminalProcessChanged: "terminal.process_changed",
+  "terminal.processChanged": "terminal.process_changed",
+  terminalTitleChanged: "terminal.title_changed",
+  "terminal.titleChanged": "terminal.title_changed",
+  terminalPwdChanged: "terminal.pwd_changed",
+  "terminal.pwdChanged": "terminal.pwd_changed",
+  sessionCreated: "session_created",
+  clientChanged: "client_changed",
+};
+
+function wireEventName(name) {
+  return owns(eventNames, name) ? eventNames[name] : name;
+}
+
+let nexState = {};
+
+const nex = {
+  version: rex.version,
+  app: rex.app,
+  json: {},
+  ui: {},
+  session: {},
+  layout: {},
+  block: {},
+  client: {},
+  fs: globalThis.fs,
+};
+
+Object.defineProperties(nex, {
+  args: { enumerable: true, get: function () { return nexState.args; } },
+  sessionId: { enumerable: true, get: function () { return nexState.context && nexState.context.sessionId; } },
+  blockId: { enumerable: true, get: function () { return nexState.context && nexState.context.blockId; } },
+  clientId: { enumerable: true, get: function () { return nexState.context && nexState.context.clientId; } },
+  windowId: { enumerable: true, get: function () { return nexState.context && nexState.context.windowId; } },
+  origin: { enumerable: true, get: function () { return nexState.context && nexState.context.origin; } },
+  cwd: { enumerable: true, get: function () { return nexState.context && nexState.context.cwd; } },
+});
+
+function runNexAction(fn, owner, ctx, args) {
+  const previous = nexState;
+  const context = protocolFromWire(ctx || {});
+  nexState = { args: args, context: context };
+  try {
+    return fn.call(owner, context, args);
+  } finally {
+    nexState = previous;
+  }
+}
+
+nex.action = function (spec) {
+  if (!spec || typeof spec !== "object" || typeof spec.name !== "string" || typeof spec.run !== "function") {
+    return rex.action(spec);
+  }
+  return rex.action(Object.assign({}, spec, {
+    run: function (ctx, args) {
+      return runNexAction(spec.run, spec, ctx, args);
+    },
+  }));
+};
+
+nex.bind = function (key, target) {
+  if (typeof target === "function") {
+    return rex.bind(key, function (ctx, args) {
+      return runNexAction(target, this, ctx, args);
+    });
+  }
+  return rex.bind(key, target);
+};
+
+nex.log = function (level, message) {
+  return rex.log(level, message === undefined || message === null ? "" : String(message));
+};
+
+nex.stop = function (code) {
+  return rex.stop(code);
+};
+
+nex.json.encode = rex.json.encode;
+nex.json.decode = rex.json.decode;
+
+nex.ui.pick = function (opts) {
+  return rex.ui.pick(mapKnown(opts, { allowOther: "allow_other" }, null));
+};
+
+nex.ui.input = rex.ui.input;
+nex.layout.block = rex.layout.block;
+
+const methodAliases = {};
+const sessionMethods = [];
+
+for (const method in calls) {
+  methodAliases[camelMethodName(method)] = method;
+  if (method.indexOf("session.") === 0) sessionMethods.push(method);
+}
+
+for (const method of sessionNoops) {
+  methodAliases[camelMethodName(method)] = method;
+  sessionMethods.push(method);
+}
+
+function wireMethodName(method) {
+  return owns(methodAliases, method) ? methodAliases[method] : method;
+}
+
+nex.call = function (method, params) {
+  const wire = wireMethodName(method);
+  return protocolFromWire(rex.call(wire, paramsToWire(wire, params)));
+};
+
+for (const method of sessionMethods) {
+  const name = camelMethodName(method.slice("session.".length));
+  const wire = method.slice("session.".length);
+  nex.session[name] = function (params) {
+    return protocolFromWire(rex.session[wire](paramsToWire(method, params)));
+  };
+}
+
+nex.block.call = function (creator, method, args) {
+  return protocolFromWire(rex.block.call(creator, blockMethodName(method), paramsToWire("block.call", args)));
+};
+
+nex.client.list = function () {
+  return nex.call("client.list");
+};
+
+nex.client.perform = function (params) {
+  return nex.call("client.perform", params);
+};
+
+nex.client.queue = function (name, args) {
+  const wire = wireMethodName(name);
+  return rex.client.queue(wire, paramsToWire(wire, args));
+};
+
+nex.servers = rex.servers;
+nex.server = rex.server;
+
+nex.exec = function (argv, opts) {
+  return protocolFromWire(rex.exec(argv, opts));
+};
+
+nex.exec.start = function (argv, opts) {
+  const handle = rex.exec.start(argv, opts);
+  const out = Object.assign({}, handle);
+  out.wait = function () {
+    return protocolFromWire(handle.wait());
+  };
+  return out;
+};
+
+nex.invoke = rex.invoke;
+
+nex.on = function (event, fn) {
+  if (typeof event !== "string" || typeof fn !== "function") {
+    return rex.on(event, fn);
+  }
+  return rex.on(wireEventName(event), function (ctx, data) {
+    return fn(protocolFromWire(ctx || {}), protocolFromWire(data || {}));
+  });
+};
+
+function scriptWait(event, filter, timeout) {
+  if (typeof filter === "number") {
+    timeout = filter;
+    filter = null;
+  }
+  const wire = wireEventName(event);
+  const wanted = filter === undefined || filter === null ? filter : mapKnown(filter, toWireFields, null);
+  return protocolFromWire(rex.wait(wire, wanted, timeout));
+}
+
 globalThis.rex = rex;
+globalThis.nex = nex;

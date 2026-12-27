@@ -81,6 +81,8 @@ export function PanelSearch(props: {
   autoFocus?: boolean;
   icon?: IconName;
   ref?: (r: InputRef) => void;
+  onFocus?: () => void;
+  onBlur?: () => void;
   capsule?: boolean;
   alt?: boolean;
   /** The panel's own header (palette, switcher): no field of its own, the
@@ -104,6 +106,8 @@ export function PanelSearch(props: {
       submitBehavior="submit"
       onChange={(e) => props.onChange(e.value)}
       onSubmit={() => props.onSubmit?.()}
+      onFocus={props.onFocus}
+      onBlur={props.onBlur}
     />
   );
   if (props.header) {

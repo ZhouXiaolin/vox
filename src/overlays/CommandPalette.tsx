@@ -57,6 +57,7 @@ export function CommandPalette() {
   const query = signal("");
   const selected = signal(0);
   const dir = signal<{ path: string; entries: DirEntry[] } | null>(null);
+  let dirToken = 0;
 
   // A fresh query for each page; rename pages start with the current name.
   effect(() => {
@@ -76,7 +77,10 @@ export function CommandPalette() {
   });
 
   async function loadDir(pane: number, path: string | null) {
+    const token = ++dirToken;
+    dir.set(null);
     const listing = await A.listDir(pane, path);
+    if (token !== dirToken) return;
     if (listing) dir.set({ path: listing.path, entries: listing.entries });
   }
 
@@ -89,7 +93,7 @@ export function CommandPalette() {
     const slash = Math.max(q.lastIndexOf("/"), q.lastIndexOf("\\"));
     const parent = slash >= 0 ? q.slice(0, slash + 1) : "";
     untracked(() => {
-      const base = parent ? expand(parent) : (paneInfo(p.pane)?.cwd ?? null);
+      const base = parent ? expand(parent) : paneInfo(p.pane)?.cwd ?? null;
       const cur = dir()?.path.replace(/\\/g, "/");
       if (base && norm(base) !== norm(cur ?? "")) loadDir(p.pane, base);
     });
@@ -124,7 +128,7 @@ export function CommandPalette() {
         return out;
       }
       case "goToDirectory":
-        return dirRows(p.pane, p.insert, q);
+        return dirRows(q, true, (path) => choosePath(p.pane, p.insert, path));
       case "plugin": {
         // A plugin's rex.ui.pick or rex.ui.input.
         const pr = pluginPrompt();
@@ -249,21 +253,23 @@ export function CommandPalette() {
     return out;
   }
 
-  function dirRows(pane: number, insert: boolean, q: string): Row[] {
+  function dirRows(q: string, showFiles: boolean, onPick: (path: string) => void): Row[] {
     const d = dir();
     if (!d) return [];
     const slash = Math.max(q.lastIndexOf("/"), q.lastIndexOf("\\"));
     const filter = q.slice(slash + 1);
-    const base = d.path.replace(/\\/g, "/").replace(/\/$/, "");
+    const slashed = d.path.replace(/\\/g, "/");
+    const trimmed = slashed.replace(/\/$/, "");
+    const base = trimmed === "" || trimmed.endsWith(":") ? slashed : trimmed;
     const here: Row = {
       key: "here",
       header: "Go to",
       label: baseNameOf(base) || base,
       icon: "folder",
       detail: shortPath(base),
-      run: () => choosePath(pane, insert, base),
+      run: () => onPick(base),
     };
-    const entries = (d.entries ?? []).filter((e) => e.is_dir || insert);
+    const entries = (d.entries ?? []).filter((e) => e.is_dir || showFiles);
     const filtered = fuzzyFilter(filter, entries, (e) => e.name)
       .filter(({ item }) => filter.startsWith(".") || !item.name.startsWith("."))
       .slice(0, 400);
@@ -273,7 +279,7 @@ export function CommandPalette() {
       matches: match.indices,
       icon: (item.is_dir ? "folder" : "file") as "folder" | "file",
       chevron: item.is_dir,
-      run: () => choosePath(pane, insert, `${base}/${item.name}`),
+      run: () => onPick(`${base}/${item.name}`),
       // Tab or → descends.
       onSelect: item.is_dir ? () => query.set(withSlash(shortPath(`${base}/${item.name}`))) : undefined,
     }));
@@ -385,6 +391,12 @@ export function CommandPalette() {
   // (a new list would start back at its top).
   const empty = computed(() => rows().length === 0);
 
+  const emptyText = computed(() => {
+    const p = page();
+    if (p.kind === "renameSession") return "Type a new name";
+    return "No matches";
+  });
+
   // Up to 15 rows, never past the window: 75 above, the field, the footer
   // and a margin below.
   const room = signal(15 * 28);
@@ -422,7 +434,7 @@ export function CommandPalette() {
             />
             <View class="mt-1.5" style={{ height: empty() ? 28 : listHeight(), overflow: "hidden" }}>
               {empty() ? (
-                <EmptyRow text={page().kind === "renameSession" ? "Type a new name" : "No matches"} />
+                <EmptyRow text={emptyText()} />
               ) : (
                 <ScrollList
                   rows={rows()}

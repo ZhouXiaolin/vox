@@ -3,7 +3,7 @@
 
 import { Nex } from "nex-native";
 import { currentSession, currentSessionId, currentTab, focusedPaneId, followedTab, model, paneInfo, sessions, tabOfPane } from "./client";
-import { layoutPanes, type DirListing, type Direction, type ServerInfo, type SplitDirection } from "./types";
+import { layoutPanes, type AgentChoice, type DirListing, type Direction, type ServerInfo, type SplitDirection } from "./types";
 import { track } from "../state/analytics";
 import { showToast } from "../state/toasts";
 
@@ -131,7 +131,7 @@ export async function zoom(pane: number, on?: boolean) {
 
 /** Moves `pane` beside `target` on `direction`'s side (dragged onto its edge). */
 export async function dockPane(pane: number, target: number, direction: SplitDirection) {
-  await send({ DockPane: { pane, target, direction } });
+  return send({ DockPane: { pane, target, direction } });
 }
 
 /** Swaps two panes of a tab (one dragged onto the other's middle). */
@@ -172,6 +172,11 @@ export async function listDir(pane: number, path: string | null): Promise<DirLis
 export async function serverInfo(): Promise<ServerInfo | null> {
   const reply = await send<{ ServerInfo: ServerInfo }>("ServerInfo", true);
   return reply && "ServerInfo" in reply ? reply.ServerInfo : null;
+}
+
+export async function listAgents(): Promise<AgentChoice[] | null> {
+  const reply = await send<{ Agents: AgentChoice[] }>("ListAgents", true);
+  return reply && "Agents" in reply ? reply.Agents : null;
 }
 
 export async function stopServer() {

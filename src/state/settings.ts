@@ -122,6 +122,7 @@ export interface Settings {
   // Integrations
   agentIntegration: boolean;
   agentNamesSessions: boolean;
+  chooseAgentOnNew: boolean;
   // Notifications
   toastPosition: ToastPosition;
   activityInTabs: boolean;
@@ -249,6 +250,7 @@ export const defaultSettings: Settings = {
   startupCommand: "",
   agentIntegration: false,
   agentNamesSessions: true,
+  chooseAgentOnNew: false,
   toastPosition: "bottomRight",
   activityInTabs: true,
   systemNotifications: true,

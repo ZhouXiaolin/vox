@@ -35,6 +35,7 @@ const PRELUDE: &str = include_str!("rex.js");
 /// Messages to the plugin thread.
 enum Msg {
     Run { name: String, ctx: Json, args: Json },
+    ExecAsync { argv: Json, opts: Json, id: u64 },
     /// `rex do <action>`: runs it and answers with what it returned.
     Do { name: String, ctx: Json, args: Json, reply: mpsc::Sender<Result<Json, String>> },
     /// A Rex event (`terminal.title_changed`, …) for `rex.on` handlers.
@@ -116,6 +117,13 @@ pub fn reload() {
 
 pub fn run(name: String, ctx: Json, args: Json) {
     send(Msg::Run { name, ctx, args });
+}
+
+pub fn exec_async(argv: Json, opts: Json) -> u64 {
+    static NEXT_EXEC: AtomicU64 = AtomicU64::new(1);
+    let id = NEXT_EXEC.fetch_add(1, Ordering::Relaxed);
+    send(Msg::ExecAsync { argv, opts, id });
+    id
 }
 
 /// Runs action `name` and waits for what it returns (`rex do`).
@@ -242,6 +250,15 @@ fn thread_main(rx: mpsc::Receiver<Msg>) {
         emit(state);
         loop {
             match rx.recv() {
+                Ok(Msg::ExecAsync { argv, opts, id }) => {
+                    std::thread::spawn(move || {
+                        let event = match exec(&argv, &opts) {
+                            Ok(result) => json!({ "type": "exec", "id": id, "result": result }),
+                            Err(e) => json!({ "type": "exec", "id": id, "error": e }),
+                        };
+                        emit(event);
+                    });
+                }
                 Ok(Msg::Run { name, ctx, args }) => {
                     let err = vm.ctx.with(|cx| run_action(&cx, &name, &ctx, &args).err().map(|e| js_error(&cx, e)));
                     if let Some(message) = err {
@@ -428,14 +445,24 @@ fn load_from(context: &Context, dir: &std::path::Path) -> Json {
             errors.push(e);
             Default::default()
         });
-        let plugins: Vec<Json> = installed_plugins(dir)
+        let mut ids = installed_plugins(dir);
+        #[cfg(target_os = "macos")]
+        if !ids.iter().any(|n| n == BUNDLED_PLUGIN.0) {
+            ids.push(BUNDLED_PLUGIN.0.to_owned());
+        }
+        ids.sort();
+        let plugins: Vec<Json> = ids
             .into_iter()
             .map(|id| {
-                let entry = manifest.get(&id).cloned().unwrap_or_default();
+                let mut entry = manifest.get(&id).cloned().unwrap_or_default();
+                #[cfg(target_os = "macos")]
+                if id == BUNDLED_PLUGIN.0 && !manifest.contains_key(&id) {
+                    entry.enabled = true;
+                }
                 // init.js's own options win: loading it twice would undo them.
                 let by_init = is_loaded(&ctx, &id);
                 let error = (entry.enabled && !by_init)
-                    .then(|| set_up(&ctx, dir, &id, &entry.options).err().map(|e| js_error(&ctx, e)))
+                    .then(|| plugin_setup_error(&ctx, dir, &id, &entry.options))
                     .flatten();
                 json!({
                     "id": id,
@@ -496,6 +523,58 @@ fn set_up(ctx: &Ctx, dir: &std::path::Path, id: &str, options: &Map<String, Json
     let f: JsFunction = ctx.globals().get("__nex_setup")?;
     let root = dir.to_string_lossy().replace('\\', "/");
     f.call::<_, JsValue>((id, root, json_to_js(ctx, &Json::Object(options.clone()))?)).map(|_| ())
+}
+
+#[cfg(target_os = "macos")]
+const BUNDLED_PLUGIN: (&str, &str) = ("opencat-video", include_str!("bundled/opencat-video.js"));
+
+fn bundled_default_on(id: &str) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        return id == BUNDLED_PLUGIN.0;
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = id;
+        false
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn bundled_on_disk(dir: &std::path::Path, id: &str) -> bool {
+    let plugins = dir.join("plugins");
+    plugins.join(id).exists() || plugins.join(format!("{id}.js")).exists()
+}
+
+#[cfg(target_os = "macos")]
+fn dev_sibling_opencat() -> String {
+    match std::path::Path::new(env!("CARGO_MANIFEST_DIR")).parent().and_then(|p| p.parent()).and_then(|nex| nex.parent()) {
+        Some(projects) => projects.join("opencat").join("target").join("release").join("opencat").to_string_lossy().into_owned(),
+        None => String::new(),
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn bundled_setup(ctx: &Ctx, dir: &std::path::Path, id: &str, options: &Map<String, Json>) -> rquickjs::Result<()> {
+    let code = BUNDLED_PLUGIN.1.replace("@OPENCAT_DEV@", &dev_sibling_opencat());
+    let eval: JsFunction = ctx.globals().get("__nex_eval_file")?;
+    let virtual_path = format!("{}/plugins/{}/init.js", dir.to_string_lossy().replace('\\', "/"), id);
+    let exports = eval.call::<_, JsValue>((virtual_path.clone(), code))?;
+    let exports = exports.as_object().ok_or_else(|| throw(ctx, "the bundled plugin has no setup"))?;
+    let setup: JsFunction = exports.get::<_, JsFunction>("setup")?;
+    let meta = JsObject::new(ctx.clone())?;
+    meta.set("id", id)?;
+    meta.set("dir", virtual_path.rsplit_once('/').map(|(d, _)| d.to_owned()).unwrap_or_default())?;
+    setup.call::<_, JsValue>((json_to_js(ctx, &Json::Object(options.clone()))?, meta))?;
+    Ok(())
+}
+
+fn plugin_setup_error(ctx: &Ctx, dir: &std::path::Path, id: &str, options: &Map<String, Json>) -> Option<String> {
+    #[cfg(target_os = "macos")]
+    if id == BUNDLED_PLUGIN.0 && !bundled_on_disk(dir, id) {
+        return bundled_setup(ctx, dir, id, options).err().map(|e| js_error(ctx, e));
+    }
+    set_up(ctx, dir, id, options).err().map(|e| js_error(ctx, e))
 }
 
 /// What's in plugins/: directories and .js files, by name.
@@ -937,7 +1016,12 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let titles: Vec<_> = s["actions"].as_array().unwrap().iter().map(|a| a["title"].as_str().unwrap()).collect();
         // One that fails doesn't keep the next from loading.
-        assert_eq!(titles, ["Hi init", "Hi Nex"], "{s}");
+        let expected: Vec<&str> = if cfg!(target_os = "macos") {
+            vec!["Hi init", "Hi Nex", "OpenCat: Video Preview"]
+        } else {
+            vec!["Hi init", "Hi Nex"]
+        };
+        assert_eq!(titles, expected, "{s}");
         let by = |id: &str| s["plugins"].as_array().unwrap().iter().find(|p| p["id"] == id).unwrap().clone();
         assert_eq!(by("broken")["error"], "no luck");
         assert_eq!(by("mine")["byInit"], true);
@@ -969,7 +1053,12 @@ mod tests {
         let s = load_from(&vm.ctx, &dir);
         let _ = std::fs::remove_dir_all(&dir);
         let titles: Vec<_> = s["actions"].as_array().unwrap().iter().map(|a| a["title"].as_str().unwrap()).collect();
-        assert_eq!(titles, ["layout here"], "{s}");
+        let expected: Vec<&str> = if cfg!(target_os = "macos") {
+            vec!["OpenCat: Video Preview", "layout here"]
+        } else {
+            vec!["layout here"]
+        };
+        assert_eq!(titles, expected, "{s}");
     }
 
     #[test]

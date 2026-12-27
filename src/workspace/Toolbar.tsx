@@ -18,6 +18,7 @@ import { requestCloseTab } from "../state/closing";
 import { setSetting, settings } from "../state/settings";
 import { dragTabLeave, dragTabOver, dropTab, grabTab, isDraggedTab, liftedTab, measureTabsBar, registerTabsBar, tabGrab, tabShiftStyle } from "../state/tabDrag";
 import { newTabWithShell, shellChoices } from "../state/shell";
+import { startNewTab } from "../state/agentLaunch";
 import { openPalette, overlay, ownWindowControls, windowMaximized } from "../state/ui";
 import { color, colorTransition, glassOn, selectedGlass, translucent, Icon, IconButton, ProgressBar, shortcutLabel, TabIconStack, WindowControls } from "../ui";
 import { tabProgress, tabTitle, tabTitleParts, tabTooltip } from "./titles";
@@ -259,7 +260,7 @@ export function Toolbar(props: { position?: "above" | "below" }) {
               testID="toolbar-new-tab"
               icon="plus"
               label={hint("tab.new")}
-              onPress={() => A.newTab()}
+              onPress={() => startNewTab()}
             />
             {shellChoices().length > 1 ? (
               <IconButton variant="menu" testID="toolbar-new-tab-shell" icon="chevronDown" label="New Tab with Shell" onPress={() => shellMenu()} />

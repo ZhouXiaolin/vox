@@ -144,6 +144,11 @@ export function PluginsPage() {
           </Card>
         </Section>
       ) : null}
+      {!available().length ? (
+        <Card>
+          <Row first label="No plugins to install yet" description="Nex runs plugins written in JavaScript. Put yours in ~/.config/nex/plugins/<name>/init.js (on Windows, %APPDATA%\nex\plugins\) and turn it on here." />
+        </Card>
+      ) : null}
       {!installed().length && !listed().length ? (
         <Card>
           <Row first label="No plugins for this system yet" description="The ones Nex can run need macOS or Linux." />

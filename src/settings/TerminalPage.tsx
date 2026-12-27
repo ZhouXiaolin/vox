@@ -236,6 +236,16 @@ export function TerminalPage() {
           </Card>
         </Section>
       </If>
+      <Section title="Agents">
+        <Card>
+          <Row
+            first
+            label="Choose an agent for new sessions and tabs"
+            description="Ask for a directory and an agent instead of opening a terminal right away."
+            control={<Switch testID="choose-agent-on-new" label="Choose an agent for new sessions and tabs" checked={s().chooseAgentOnNew} onChange={(v) => setSetting("chooseAgentOnNew", v)} />}
+          />
+        </Card>
+      </Section>
       <Section title="Typography">
         <Card class="pb-1">
           <Row

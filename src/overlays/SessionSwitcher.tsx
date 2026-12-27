@@ -5,7 +5,7 @@
 
 import { cleanup, computed, keymap, platform, signal, View } from "nsh";
 import { titleBar } from "nsh/desktop";
-import * as A from "../nex/actions";
+import { startNewSession } from "../state/agentLaunch";
 import { currentSessionId, sessions } from "../nex/client";
 import { bindingsOf, commandsById } from "../state/commands";
 import { fuzzyFilter } from "../state/fuzzy";
@@ -52,7 +52,7 @@ export function SessionSwitcher() {
       sep: "before",
       run: () => {
         closeOverlay();
-        A.newSession(q && !exact ? q : undefined);
+        startNewSession(q && !exact ? q : undefined);
       },
     });
     return out;

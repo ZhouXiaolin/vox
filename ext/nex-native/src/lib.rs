@@ -16,6 +16,11 @@ mod fonts;
 mod keys;
 mod launch;
 mod omarchy;
+#[cfg(target_os = "macos")]
+mod opencat_preview;
+#[cfg(target_os = "macos")]
+#[cfg(target_os = "macos")]
+pub mod preview;
 mod paint;
 mod rows;
 mod plugins;
@@ -33,7 +38,13 @@ pub use terminal::{NexTerminal, NexTerminalApi, NexTerminalEvent, NexTerminalPro
 /// What the nshm exports to TSX.
 #[native_module("nex-native")]
 fn native(registry: &mut Registry) {
-    registry.register::<NexTerminal>().module::<Nex>().module::<stats::Diagnostics>();
+    registry.register::<NexTerminal>().module::<Nex>().module::<preview::Preview>().module::<stats::Diagnostics>();
+}
+
+#[cfg(target_os = "macos")]
+#[native_components(macos)]
+fn components(components: &nsh_platform_macos::Components) {
+    components.register(opencat_preview::NAME, std::rc::Rc::new(|cx| Box::new(opencat_preview::OpencatPreview::new(cx))));
 }
 
 /// Changes the plugins' files off the engine's thread, then loads them
@@ -261,12 +272,26 @@ impl Nex {
         plugins::run(name, ctx, JsonValue::Object(Default::default()));
     }
 
+    pub fn run_plugin_action_args(name: String, ctx: JsonValue, args: JsonValue) {
+        plugins::run(name, ctx, args);
+    }
+
+    pub fn exec_async(argv: JsonValue, opts: JsonValue) -> f64 {
+        plugins::exec_async(argv, opts) as f64
+    }
+
     /// The text of `pane` (scrollback and screen, soft wraps joined), or
     /// null for a pane this window has not shown.
     pub fn pane_text(pane: f64) -> Option<String> {
         let mut text = None;
         store::store_if_ready(|s| text = s.text_of(pane as u64));
         text
+    }
+
+    pub fn pane_preview(pane: f64) -> Option<JsonValue> {
+        let mut out = None;
+        store::store_if_ready(|s| out = s.preview_of(pane as u64));
+        out
     }
 
     /// Sends a Rex event (`terminal.title_changed`, …) to the plugins'

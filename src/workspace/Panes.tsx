@@ -14,15 +14,19 @@ import { mix, shaded } from "../state/themes";
 import { bindingsOf, commandsById, openFind } from "../state/commands";
 import { measureTabTargets, setPaneDragHandlers, tabDropKey, tabTargetAt } from "../state/paneDrag";
 import { requestClosePane } from "../state/closing";
+import { startNewTab } from "../state/agentLaunch";
 import { BASE_LINE, blinkPeriod, settings } from "../state/settings";
 import { showToast } from "../state/toasts";
+import { closeVideoPanel, updateVideoPanel, videoPanel, type VideoDockZone } from "../state/video";
 import { dialogsOpen, find, openPalette, overlay, registerTerminal, selectedPanes, settingsOpen, terminalFocused, terminalRef, unregisterTerminal, windowFocused, windowMaximized, hoveredPane } from "../state/ui";
 import { color, colorTransition, duration, motion, glassAlpha, glassOn, IconButton, shortcutLabel, terminalFamilies, translucent, WindowControls, AppMark, Button, popTransition, paneGlassEdge, radius, paneGlassOutline, paneGlassGlow, glassGlow, GLOW_DEPTH, ProgramGlyph, shadow } from "../ui";
 import { FindBar } from "../overlays/FindBar";
 import { computeRects, dragShares, withShares, type DividerRect } from "./layout";
+import { MathOverlay } from "./MathOverlay";
 import { panesSliding, sidebarRoom, sidebarRoomTakes } from "./Sidebar";
 import { paneTitle, paneTitleParts } from "./titles";
 import { TitleLabel } from "./TitleLabel";
+import { VideoPanel } from "./VideoPanel";
 
 const HEADER = 32;
 
@@ -288,94 +292,97 @@ function PaneCard(props: {
           {props.windowControls ? <WindowControls class="self-start ml-1" maximized={windowMaximized()} height={HEADER} /> : null}
         </View>
       ) : null}
-      <NexTerminal
-        ref={(r) => {
-          ref = r;
-          registerTerminal(props.id, r);
-          // A pane focused before its terminal was made (a float just
-          // opened, a pane just floated): the area's focus effect found no
-          // terminal (or the one it left), so take the keyboard now.
-          const free = () => focused() && overlay() == null && find() == null;
-          if (r && untracked(free)) setTimeout(() => untracked(free) && r.focus(), 0);
-        }}
-        class="flex-1"
-        pane={props.id}
-        theme={paneTheme()}
-        fontFamily={terminalFamilies(settings().fontFamily, settings().fallbackFonts)}
-        fontSize={settings().fontSize}
-        lineHeight={lineHeight()}
-        letterSpacing={settings().characterSpacing}
-        paddingX={settings().paddingX}
-        paddingY={settings().paddingY}
-        cursorShape={settings().cursorStyle}
-        cursorBlink={blinkPeriod(settings().cursorBlink) > 0}
-        cursorBlinkMs={blinkPeriod(settings().cursorBlink)}
-        cursorThickness={settings().cursorThickness}
-        cursorRounded={settings().cursorRounded}
-        forceCursorStyle={settings().forceCursorStyle}
-        cursorGlide={settings().cursorSmoothMovement ? duration(motion.cursor) : 0}
-        optionAsAlt={settings().optionAsAlt}
-        smoothScrolling={settings().smoothScrolling}
-        active={focused()}
-        dim={dim()}
-        backgroundOpacity={glassOn() ? 0 : 1}
-        search={find()?.pane === props.id ? find()!.query : null}
-        searchRegex={find()?.regex ?? false}
-        copyOnSelect={settings().copyOnSelect}
-        // Omarchy's Super-drag: anywhere on the terminal, Super (or its
-        // stand-in) held, the pane moves as its header does.
-        paneDragModifier={multi() && settings().superKey !== "shift" ? settings().superKey : null}
-        onPaneDrag={(e: { phase: string; x: number; y: number }) => {
-          const at = { x: e.x, y: e.y };
-          if (e.phase === "start") props.onDragStart?.(props.id, at, true);
-          else if (e.phase === "move") props.onDragMove?.(at);
-          else props.onDragEnd?.(at);
-        }}
-        testID="pane-terminal"
-        onHover={(e: { hovered: boolean }) => overTerminal.set(e.hovered)}
-        accessibilityLabel={`Terminal: ${paneTitle(info())}`}
-        onPress={() => {
-          pressedPane = props.id;
-          if (!focused()) A.focusPane(props.id);
-          if (overlay()) overlay.set(null);
-        }}
-        onFocusChange={(e) => {
-          if (e.focused) terminalFocused.set(props.id);
-          else if (terminalFocused() === props.id) terminalFocused.set(null);
-          // The keyboard arrived here, but the tab's focused pane is
-          // another: a late focus event from an earlier `focus()`, or a
-          // restore after an overlay. The server's focused pane is the
-          // truth (a press moves it), so the keyboard goes back there.
-          // Moving the server's focus from here instead made a float and
-          // the tiled pane under it trade the keyboard back and forth
-          // without end (#113).
-          if (e.focused && !focused()) {
-            setTimeout(() => {
-              const p = focusedPaneId();
-              if (p == null || p === props.id || pressedPane === props.id) return;
-              if (overlay() == null && find() == null) terminalRef(p)?.focus();
-            }, 0);
-          }
-        }}
-        onContextMenu={async () => {
-          const has = !!(await ref?.hasSelection());
-          terminalMenu(props.id, has, !has && !!(await ref?.tracksMouse()));
-        }}
-        onSelectionChange={(e) => selectedPanes.update((m) => ({ ...m, [props.id]: e.selected }))}
-        onCopy={(e) => {
-          if (settings().copyOnSelect) Clipboard.writeText(e.text);
-        }}
-        openLinks={settings().linkHandling !== "neverOpen"}
-        onOpenLink={(e) => openLink(e.url)}
-        onFileDrag={(e: { over: boolean }) => {
-          filesOver.set(e.over);
-          if (e.over) {
+      <View class="flex-1 overflow-hidden">
+        <NexTerminal
+          ref={(r) => {
+            ref = r;
+            registerTerminal(props.id, r);
+            // A pane focused before its terminal was made (a float just
+            // opened, a pane just floated): the area's focus effect found no
+            // terminal (or the one it left), so take the keyboard now.
+            const free = () => focused() && overlay() == null && find() == null;
+            if (r && untracked(free)) setTimeout(() => untracked(free) && r.focus(), 0);
+          }}
+          class="flex-1"
+          pane={props.id}
+          theme={paneTheme()}
+          fontFamily={terminalFamilies(settings().fontFamily, settings().fallbackFonts)}
+          fontSize={settings().fontSize}
+          lineHeight={lineHeight()}
+          letterSpacing={settings().characterSpacing}
+          paddingX={settings().paddingX}
+          paddingY={settings().paddingY}
+          cursorShape={settings().cursorStyle}
+          cursorBlink={blinkPeriod(settings().cursorBlink) > 0}
+          cursorBlinkMs={blinkPeriod(settings().cursorBlink)}
+          cursorThickness={settings().cursorThickness}
+          cursorRounded={settings().cursorRounded}
+          forceCursorStyle={settings().forceCursorStyle}
+          cursorGlide={settings().cursorSmoothMovement ? duration(motion.cursor) : 0}
+          optionAsAlt={settings().optionAsAlt}
+          smoothScrolling={settings().smoothScrolling}
+          active={focused()}
+          dim={dim()}
+          backgroundOpacity={glassOn() ? 0 : 1}
+          search={find()?.pane === props.id ? find()!.query : null}
+          searchRegex={find()?.regex ?? false}
+          copyOnSelect={settings().copyOnSelect}
+          // Omarchy's Super-drag: anywhere on the terminal, Super (or its
+          // stand-in) held, the pane moves as its header does.
+          paneDragModifier={multi() && settings().superKey !== "shift" ? settings().superKey : null}
+          onPaneDrag={(e: { phase: string; x: number; y: number }) => {
+            const at = { x: e.x, y: e.y };
+            if (e.phase === "start") props.onDragStart?.(props.id, at, true);
+            else if (e.phase === "move") props.onDragMove?.(at);
+            else props.onDragEnd?.(at);
+          }}
+          testID="pane-terminal"
+          onHover={(e: { hovered: boolean }) => overTerminal.set(e.hovered)}
+          accessibilityLabel={`Terminal: ${paneTitle(info())}`}
+          onPress={() => {
             pressedPane = props.id;
             if (!focused()) A.focusPane(props.id);
-          }
-        }}
-        onSearchResults={(e) => find.update((f) => (f && f.pane === props.id ? { ...f, count: e.count, current: e.current } : f))}
-      />
+            if (overlay()) overlay.set(null);
+          }}
+          onFocusChange={(e) => {
+            if (e.focused) terminalFocused.set(props.id);
+            else if (terminalFocused() === props.id) terminalFocused.set(null);
+            // The keyboard arrived here, but the tab's focused pane is
+            // another: a late focus event from an earlier `focus()`, or a
+            // restore after an overlay. The server's focused pane is the
+            // truth (a press moves it), so the keyboard goes back there.
+            // Moving the server's focus from here instead made a float and
+            // the tiled pane under it trade the keyboard back and forth
+            // without end (#113).
+            if (e.focused && !focused()) {
+              setTimeout(() => {
+                const p = focusedPaneId();
+                if (p == null || p === props.id || pressedPane === props.id) return;
+                if (overlay() == null && find() == null) terminalRef(p)?.focus();
+              }, 0);
+            }
+          }}
+          onContextMenu={async () => {
+            const has = !!(await ref?.hasSelection());
+            terminalMenu(props.id, has, !has && !!(await ref?.tracksMouse()));
+          }}
+          onSelectionChange={(e) => selectedPanes.update((m) => ({ ...m, [props.id]: e.selected }))}
+          onCopy={(e) => {
+            if (settings().copyOnSelect) Clipboard.writeText(e.text);
+          }}
+          openLinks={settings().linkHandling !== "neverOpen"}
+          onOpenLink={(e) => openLink(e.url)}
+          onFileDrag={(e: { over: boolean }) => {
+            filesOver.set(e.over);
+            if (e.over) {
+              pressedPane = props.id;
+              if (!focused()) A.focusPane(props.id);
+            }
+          }}
+          onSearchResults={(e) => find.update((f) => (f && f.pane === props.id ? { ...f, count: e.count, current: e.current } : f))}
+        />
+        <MathOverlay pane={props.id} background={paneTheme().background} />
+      </View>
       {/* Where files dragged in will go. */}
       {filesOver() ? <View testID="pane-file-drop" class="pointer-events-none absolute inset-0 rounded-(--radius-pane) border-2 border-ring" /> : null}
       <If when={find()?.pane === props.id}>
@@ -495,7 +502,7 @@ function EmptySession(props: { windowControls: boolean; titleBar?: boolean }) {
       </View>
       <View class="flex-1 items-center justify-center gap-3" style={{ paddingBottom: HEADER }}>
         <Text class="text-[13px] text-fg-muted">No tabs in this session</Text>
-        <Button testID="empty-session-new-tab" label="New Tab" onPress={() => void A.newTab()} />
+        <Button testID="empty-session-new-tab" label="New Tab" onPress={() => startNewTab()} />
       </View>
     </View>
   );
@@ -599,6 +606,96 @@ export function PaneArea(props: { windowControls: boolean; leadingInset?: number
   };
   const tab = currentTab;
   const gap = () => (settings().paneStyle === "compact" ? 1 : 8);
+  const videoTab = computed(() => videoPanel()?.tab ?? null);
+  const videoOpen = computed(() => {
+    const t = tab();
+    return videoTab() != null && videoTab() === t?.id;
+  });
+  const videoShare = computed(() => videoPanel()?.share ?? 0);
+  const videoZone = computed(() => videoPanel()?.zone ?? "Right");
+  const VIDEO_MIN_THICK = 200;
+  const videoRect = computed<{ x: number; y: number; w: number; h: number } | null>(() => {
+    const { w, h } = size();
+    if (!videoOpen() || w === 0 || h === 0) return null;
+    const zone = videoZone();
+    const vertical = zone === "Left" || zone === "Right";
+    const extent = vertical ? w : h;
+    const thick = Math.round(Math.min(Math.max(videoShare() * extent, VIDEO_MIN_THICK), extent - 160));
+    if (thick <= 0 || thick >= extent) return null;
+    if (zone === "Right") return { x: w - thick, y: 0, w: thick, h };
+    if (zone === "Left") return { x: 0, y: 0, w: thick, h };
+    if (zone === "Down") return { x: 0, y: h - thick, w, h: thick };
+    return { x: 0, y: 0, w, h: thick };
+  });
+  const videoDividerRect = computed(() => {
+    const vr = videoRect();
+    const { w, h } = size();
+    if (!vr) return { x: 0, y: 0, w: 0, h: 0 };
+    const g = gap();
+    const hit = Math.max(g, 6);
+    const zone = videoZone();
+    if (zone === "Right") return { x: vr.x - g / 2 - hit / 2, y: 0, w: hit, h };
+    if (zone === "Left") return { x: vr.w + g / 2 - hit / 2, y: 0, w: hit, h };
+    if (zone === "Up") return { x: 0, y: vr.h + g / 2 - hit / 2, w, h: hit };
+    return { x: 0, y: vr.y - g / 2 - hit / 2, w, h: hit };
+  });
+  const region = computed(() => {
+    const { w, h } = size();
+    const vr = videoRect();
+    if (!vr) return { x: 0, y: 0, w, h };
+    const g = gap();
+    const zone = videoZone();
+    if (zone === "Right") return { x: 0, y: 0, w: Math.max(60, vr.x - g), h };
+    if (zone === "Left") return { x: vr.w + g, y: 0, w: Math.max(60, w - vr.w - g), h };
+    if (zone === "Up") return { x: 0, y: vr.h + g, w, h: Math.max(60, h - vr.h - g) };
+    return { x: 0, y: 0, w, h: Math.max(60, vr.y - g) };
+  });
+  const vdrag = signal<{ start: number; share0: number; axis: "h" | "v"; sign: number; length: number } | null>(null);
+  const vDock = signal<{ start: { x: number; y: number }; started: boolean; zone: VideoDockZone | null } | null>(null);
+  const startVDrag = (zone: VideoDockZone, at: { x: number; y: number }) => {
+    const p = videoPanel();
+    if (!p) return;
+    const vertical = zone === "Left" || zone === "Right";
+    vdrag.set({
+      start: vertical ? at.x : at.y,
+      share0: p.share,
+      axis: vertical ? "h" : "v",
+      sign: zone === "Left" || zone === "Up" ? 1 : -1,
+      length: vertical ? size().w : size().h,
+    });
+  };
+  const moveVDrag = (at: { x: number; y: number }) => {
+    const d = vdrag();
+    if (!d) return;
+    const pos = d.axis === "h" ? at.x : at.y;
+    const shares = dragShares([d.share0, 1 - d.share0], 0, d.sign * (pos - d.start), d.length, 60);
+    updateVideoPanel({ share: shares[0] });
+  };
+  const startVDock = (page: { x: number; y: number }) => {
+    vDock.set({ start: page, started: false, zone: null });
+    void measureTabTargets();
+    void areaRef?.measure?.().then((m: any) => {
+      if (m) {
+        origin.x = m.pagePosition.x;
+        origin.y = m.pagePosition.y;
+      }
+    });
+  };
+  const moveVDock = (page: { x: number; y: number }) => {
+    const d = vDock();
+    if (!d) return;
+    if (!d.started && Math.hypot(page.x - d.start.x, page.y - d.start.y) < 6) return;
+    const at = { x: page.x - origin.x, y: page.y - origin.y };
+    const hit = rects().panes.find((r) => at.x >= r.x && at.x < r.x + r.w && at.y >= r.y && at.y < r.y + r.h);
+    const z = hit ? dockZone(hit, at) : null;
+    const zone = z && z !== "Center" ? z : d.zone;
+    vDock.set({ ...d, started: true, zone });
+  };
+  const endVDock = () => {
+    const d = vDock();
+    vDock.set(null);
+    if (d?.started && d.zone) updateVideoPanel({ zone: d.zone });
+  };
   const layout = computed(() => {
     const t = tab();
     if (!t) return null;
@@ -607,9 +704,9 @@ export function PaneArea(props: { windowControls: boolean; leadingInset?: number
   });
   const rects = computed(() => {
     const l = layout();
-    const { w, h } = size();
+    const { x, y, w, h } = region();
     if (!l || w === 0) return { panes: [], dividers: [] };
-    return computeRects(l, 0, 0, w, h, gap());
+    return computeRects(l, x, y, w, h, gap());
   });
   const floats = computed(() => tab()?.floats ?? []);
   const paneIds = computed(() => {
@@ -633,6 +730,16 @@ export function PaneArea(props: { windowControls: boolean; leadingInset?: number
     });
   });
 
+  effect(() => {
+    // The OpenCat panel lives with the tab it opened in: another tab (or no
+    // tab) closes it, and nothing of its own is left behind.
+    const t = tab();
+    const p = videoPanel();
+    untracked(() => {
+      if (p && (!t || p.tab !== t.id)) closeVideoPanel();
+    });
+  });
+
   return (
     <View
       testID="pane-area"
@@ -641,6 +748,9 @@ export function PaneArea(props: { windowControls: boolean; leadingInset?: number
       onLayout={(e) => measured.set({ w: e.bounds.size.width, h: e.bounds.size.height, room: untracked(sidebarRoom) })}
       onMouseMove={(e: any) => {
         if (dock()) return moveDock(e.pagePosition ?? e.position);
+        const vd = vdrag();
+        if (vd) return moveVDrag(e.pagePosition ?? e.position);
+        if (vDock()) return moveVDock(e.pagePosition ?? e.position);
         const dr = drag();
         if (!dr) return;
         const pos = dr.d.axis === "Horizontal" ? e.pagePosition?.x ?? e.position.x : e.pagePosition?.y ?? e.position.y;
@@ -649,6 +759,8 @@ export function PaneArea(props: { windowControls: boolean; leadingInset?: number
       }}
       onMouseUp={() => {
         if (dock()) return endDock();
+        if (vdrag()) return vdrag.set(null);
+        if (vDock()) return endVDock();
         const dr = drag();
         const t = tab();
         if (dr && t) A.setShares(t.id, dr.d.path, dr.shares);
@@ -657,6 +769,53 @@ export function PaneArea(props: { windowControls: boolean; leadingInset?: number
       }}
     >
       {currentSession() && !tab() ? <EmptySession windowControls={props.windowControls} titleBar={props.titleBar} /> : null}
+      {videoOpen() ? (
+        <>
+          <View
+            testID="video-dock"
+            class="absolute overflow-hidden rounded-(--radius-pane) border border-pane-border"
+            style={{
+              left: videoRect()?.x ?? 0,
+              top: videoRect()?.y ?? 0,
+              width: videoRect()?.w ?? 0,
+              height: videoRect()?.h ?? 0,
+              backgroundColor: terminalTheme().background,
+            }}
+          >
+            <VideoPanel
+              titleBar={!!props.titleBar && videoZone() === "Up"}
+              windowControls={props.windowControls && videoZone() === "Up"}
+              leadingInset={videoZone() === "Up" ? props.leadingInset : undefined}
+              onDockPressDown={startVDock}
+            />
+          </View>
+          <View
+            testID="video-divider"
+            class="absolute"
+            style={{
+              left: videoDividerRect().x,
+              top: videoDividerRect().y,
+              width: videoDividerRect().w,
+              height: videoDividerRect().h,
+              cursor: videoZone() === "Left" || videoZone() === "Right" ? "col-resize" : "row-resize",
+            }}
+            onPressDown={(e: any) =>
+              startVDrag(videoZone(), { x: e.pagePosition?.x ?? e.position.x, y: e.pagePosition?.y ?? e.position.y })
+            }
+          >
+            {settings().paneStyle === "compact" ? (
+              <View
+                class="absolute bg-pane-border"
+                style={
+                  videoZone() === "Left" || videoZone() === "Right"
+                    ? { left: videoDividerRect().w / 2 - 0.5, top: 0, width: 1, height: videoDividerRect().h }
+                    : { top: videoDividerRect().h / 2 - 0.5, left: 0, height: 1, width: videoDividerRect().w }
+                }
+              />
+            ) : null}
+          </View>
+        </>
+      ) : null}
       <Each of={paneIds()} key={(id) => id}>
         {(id) => {
           const r = () => rects().panes.find((p) => p.id === id());

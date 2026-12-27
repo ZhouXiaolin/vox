@@ -1386,6 +1386,19 @@ pub fn NexTerminal(props: NexTerminalProps, cx: Scope<NexTerminalEvent>) -> impl
         });
     }
 
+    {
+        let v = v.clone();
+        let term = term.clone();
+        effect(move || {
+            let m = v.metrics.get();
+            let (px, py) = v.pad.get();
+            let geom = (m.cell_w, m.line_h, px, py);
+            let t = term();
+            t.geom_cell.set(geom);
+            t.geom.set(geom);
+        });
+    }
+
     // Terminal keys while the hidden input has the keyboard.
     {
         let v = v.clone();

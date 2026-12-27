@@ -15,6 +15,7 @@ import { layoutPanes, type SplitDirection, type TabInfo } from "../nex/types";
 import { catalogPlugin, type CatalogPlugin } from "./plugin-catalog";
 import { closeOverlay, openPalette, overlay } from "./ui";
 import { showToast } from "./toasts";
+import { handleExecEvent, openVideoPanel } from "./video";
 
 
 export interface PluginAction {
@@ -96,6 +97,9 @@ export async function startPlugins() {
         break;
       case "log":
         if (e.level === "error" || e.level === "warn") console.warn(`plugin: ${e.message}`);
+        break;
+      case "exec":
+        handleExecEvent(e);
         break;
     }
   });
@@ -254,8 +258,9 @@ function context() {
   };
 }
 
-export function runPluginAction(name: string) {
-  Nex.runPluginAction(name, context());
+export function runPluginAction(name: string, args?: Record<string, unknown>) {
+  if (args) Nex.runPluginActionArgs(name, context(), args);
+  else Nex.runPluginAction(name, context());
 }
 
 // Answers from the palette.
@@ -649,6 +654,10 @@ async function answer(id: number, kind: string, params: any) {
       case "client_queue": {
         // What an action asked the app to do once it returned.
         const a = params.args ?? {};
+        if (params.name === "nex.video") {
+          if (a.op === "open") openVideoPanel(a);
+          return reply(id, {});
+        }
         if (params.name === "session.select") {
           if (num(a.session_id) != null) currentSessionId.set(num(a.session_id)!);
           if (num(a.window_id) != null) await A.selectTab(num(a.window_id)!);

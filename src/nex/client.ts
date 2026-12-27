@@ -34,6 +34,8 @@ export const status = computed<Status>(() => (statusSource()?.() as Status | nul
  * started by an older Nex keeps running after an update. */
 export const canMoveToSession = computed(() => (status().server?.protocol ?? 0) >= 8);
 
+export const canListAgents = computed(() => (status().server?.protocol ?? 0) >= 9);
+
 /** The session this window shows (client-side: other clients show their own). */
 export const currentSessionId = signal<number | null>(null);
 

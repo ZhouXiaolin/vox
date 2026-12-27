@@ -78,7 +78,9 @@ import {
   Trash2,
   TriangleAlert,
   X,
+  Pause,
   Play,
+  Download,
 } from "nsh-icon-lucide";
 
 /** A landscape window cut by `divider`: 13 × 10 pt at size 14, as Rex's. */
@@ -125,6 +127,8 @@ export const icons = {
   gear: Settings,
   bell: Bell,
   play: Play,
+  pause: Pause,
+  download: Download,
   bellOff: BellOff,
   palette: Palette,
   keyboard: Keyboard,

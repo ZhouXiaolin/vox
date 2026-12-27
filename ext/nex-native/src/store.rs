@@ -17,7 +17,7 @@ use futures_util::StreamExt;
 use nsh_core::JsonValue;
 use nsh_core::prelude::*;
 use nex_core::client::{self, ClientEvent, Connection, Origin};
-use nex_core::emu::{EmuEvent, Emulator};
+use nex_core::emu::{EmuEvent, Emulator, ViewportLine};
 
 use crate::paint::{CursorPaint, Highlights, Renderer, RowPaint, Theme};
 use crate::rows::{Drawn, place};
@@ -65,6 +65,9 @@ pub struct PaneTerm {
     pub cursor_row: Signal<Rc<RowPaint>>,
     pub cols: Signal<u16>,
     pub cursor: Signal<CursorPaint>,
+    pub geom: Signal<(f32, f32, f32, f32)>,
+    pub geom_cell: Cell<(f32, f32, f32, f32)>,
+    pub ready_cell: Cell<bool>,
     /// (rows scrolled back from the bottom, scrollback rows, screen rows).
     pub scroll: Signal<(usize, usize, usize)>,
     /// The colours rows resolve with (the view's theme).
@@ -207,6 +210,54 @@ impl Store {
         self.terms.borrow().get(&pane).map(|t| t.emu.borrow().text())
     }
 
+    pub fn preview_of(&self, pane: PaneId) -> Option<JsonValue> {
+        let t = self.terms.borrow().get(&pane).cloned()?;
+        if !t.ready_cell.get() {
+            return None;
+        }
+        let (cell_w, line_h, pad_x, pad_y) = t.geom_cell.get();
+        let (cols, rows, offset, history, alt, lines) = {
+            let emu = t.emu.borrow();
+            (emu.cols(), emu.rows(), emu.display_offset(), emu.history(), emu.alt_screen(), emu.viewport_lines())
+        };
+        let text: String = lines.iter().map(|l| l.text.as_str()).collect::<Vec<_>>().join("\n");
+        let mut blocks: Vec<JsonValue> = Vec::new();
+        for block in crate::preview::extract_blocks(&text) {
+            let (kind, display) = match &block.kind {
+                crate::preview::BlockKind::Math { display: true } => ("math", true),
+                crate::preview::BlockKind::Mermaid => ("mermaid", false),
+                _ => continue,
+            };
+            let Some((row_start, col, row_end)) = block_rows(&lines, &block.range) else { continue };
+            use std::hash::{Hash, Hasher};
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            kind.hash(&mut h);
+            display.hash(&mut h);
+            block.source.hash(&mut h);
+            blocks.push(serde_json::json!({
+                "kind": kind,
+                "source": block.source,
+                "display": display,
+                "key": h.finish().to_string(),
+                "rowStart": row_start,
+                "rowEnd": row_end,
+                "col": col,
+            }));
+        }
+        Some(serde_json::json!({
+            "cols": cols,
+            "rows": rows,
+            "offset": offset,
+            "history": history,
+            "alt": alt,
+            "cellW": cell_w,
+            "cellH": line_h,
+            "padX": pad_x,
+            "padY": pad_y,
+            "blocks": blocks,
+        }))
+    }
+
     /// The terminal of `pane`, made (and attached) on first use.
     pub fn term(&self, pane: PaneId) -> Rc<PaneTerm> {
         if let Some(t) = self.terms.borrow().get(&pane) {
@@ -231,6 +282,9 @@ impl Store {
                 cursor_row: signal(Rc::new(RowPaint::default())),
                 cols: signal(cols),
                 cursor: signal(CursorPaint::default()),
+                geom: signal((8.0, 16.0, 10.0, 6.0)),
+                geom_cell: Cell::new((8.0, 16.0, 10.0, 6.0)),
+                ready_cell: Cell::new(false),
                 scroll: signal((0, 0, rows as usize)),
                 theme: RefCell::new(Rc::new(Theme::default())),
                 highlights: RefCell::new(Vec::new()),
@@ -461,6 +515,7 @@ impl Store {
                     t.full.set(true);
                 }
                 self.drain_events(&t);
+                t.ready_cell.set(true);
                 if !t.ready.get_untracked() {
                     t.ready.set(true);
                 }
@@ -621,6 +676,24 @@ impl PaneTerm {
         *self.theme.borrow_mut() = theme;
         self.full.set(true);
     }
+}
+
+fn line_at(lines: &[ViewportLine], at: usize) -> Option<(usize, &ViewportLine)> {
+    let mut start = 0usize;
+    for line in lines {
+        if at >= start && at < start + line.text.len() {
+            return Some((at - start, line));
+        }
+        start += line.text.len() + 1;
+    }
+    None
+}
+
+fn block_rows(lines: &[ViewportLine], range: &std::ops::Range<usize>) -> Option<(usize, usize, usize)> {
+    let (offset, start_line) = line_at(lines, range.start)?;
+    let (_, end_line) = line_at(lines, range.end.checked_sub(1)?)?;
+    let col = start_line.text[..offset].chars().count();
+    Some((start_line.start, col, end_line.end))
 }
 
 /// Redraws `pane` on the next frame (a view changed its scroll, selection or

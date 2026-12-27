@@ -136,6 +136,124 @@ pub fn which(name: &str) -> Option<PathBuf> {
     std::env::split_paths(&path).map(|d| d.join(name)).find(|p| p.is_file())
 }
 
+const AGENTS: [(&str, &str); 4] = [("claude", "Claude Code"), ("pi", "Pi"), ("codex", "Codex"), ("opencode", "OpenCode")];
+
+pub fn available_agents() -> Vec<crate::proto::AgentChoice> {
+    let mut extra: Vec<PathBuf> = Vec::new();
+    #[cfg(target_os = "macos")]
+    extra.push(PathBuf::from("/opt/homebrew/bin"));
+    #[cfg(target_os = "linux")]
+    extra.push(PathBuf::from("/home/linuxbrew/.linuxbrew/bin"));
+    extra.push(PathBuf::from("/usr/local/bin"));
+    if let Some(home) = dirs::home_dir() {
+        for dir in [".local/bin", ".bun/bin", ".opencode/bin"] {
+            extra.push(home.join(dir));
+        }
+    }
+    let mut found: Vec<(usize, PathBuf)> = Vec::new();
+    let mut missing: Vec<&str> = Vec::new();
+    for (i, (exe, _)) in AGENTS.iter().enumerate() {
+        match find_agent(exe, &extra) {
+            Some(path) => found.push((i, path)),
+            None => missing.push(exe),
+        }
+    }
+    #[cfg(not(windows))]
+    if !missing.is_empty() {
+        let shell = shell_agent_paths();
+        for (i, (exe, _)) in AGENTS.iter().enumerate() {
+            if missing.contains(exe) && let Some(path) = shell.get(*exe) {
+                found.push((i, path.clone()));
+            }
+        }
+    }
+    found.sort_by_key(|(i, _)| *i);
+    found
+        .into_iter()
+        .map(|(i, path)| crate::proto::AgentChoice {
+            id: AGENTS[i].0.into(),
+            name: AGENTS[i].1.into(),
+            command: agent_command(&path),
+        })
+        .collect()
+}
+
+#[cfg(not(windows))]
+fn shell_agent_paths() -> &'static HashMap<String, PathBuf> {
+    static CACHE: std::sync::OnceLock<HashMap<String, PathBuf>> = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| {
+        let mut map = HashMap::new();
+        let Ok(shell) = std::env::var("SHELL") else { return map };
+        let query = AGENTS
+            .iter()
+            .map(|(exe, _)| format!("command -v {exe};"))
+            .collect::<String>();
+        let Ok(out) = std::process::Command::new(shell).arg("-lc").arg(&query).output() else {
+            return map;
+        };
+        for line in String::from_utf8_lossy(&out.stdout).lines() {
+            let path = PathBuf::from(line.trim());
+            if executable(&path)
+                && let Some(name) = path.file_name().map(|n| n.to_string_lossy().into_owned())
+            {
+                map.insert(name, path);
+            }
+        }
+        map
+    })
+}
+
+fn agent_names(exe: &str) -> Vec<String> {
+    #[cfg(windows)]
+    {
+        [".exe", ".cmd", ".bat", ".com"].iter().map(|ext| format!("{exe}{ext}")).collect()
+    }
+    #[cfg(not(windows))]
+    {
+        vec![exe.to_owned()]
+    }
+}
+
+fn find_agent(exe: &str, extra: &[PathBuf]) -> Option<PathBuf> {
+    let names = agent_names(exe);
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    if let Some(path) = std::env::var_os("PATH") {
+        dirs.extend(std::env::split_paths(&path).filter(|d| d.is_absolute()));
+    }
+    dirs.extend(extra.iter().cloned());
+    dirs.into_iter()
+        .flat_map(|d| names.iter().map(move |n| d.join(n)))
+        .find(|p| executable(p))
+}
+
+fn executable(path: &Path) -> bool {
+    let Ok(m) = std::fs::metadata(path) else { return false };
+    if !m.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        return m.permissions().mode() & 0o111 != 0;
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+fn agent_command(path: &Path) -> Vec<String> {
+    let text = path.to_string_lossy().into_owned();
+    #[cfg(windows)]
+    {
+        let lower = text.to_lowercase();
+        if lower.ends_with(".cmd") || lower.ends_with(".bat") {
+            return vec!["cmd".into(), "/c".into(), text];
+        }
+    }
+    vec![text]
+}
+
 fn now_secs() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
@@ -1147,6 +1265,7 @@ impl State {
                 let base = path.or_else(|| self.pane_cwd(pane)).unwrap_or_else(home_dir);
                 Reply::Dir(list_dir(&base)?)
             }
+            Request::ListAgents => Reply::Agents(available_agents()),
             Request::StopServer => {
                 self.stopping = true;
                 Reply::Ok
@@ -1249,7 +1368,7 @@ fn list_dir(path: &str) -> Result<DirListing, String> {
     let dir = std::fs::canonicalize(path).map_err(|e| format!("{path}: {e}"))?;
     let mut entries = Vec::new();
     for e in std::fs::read_dir(&dir).map_err(|e| format!("{path}: {e}"))?.flatten() {
-        let meta = e.metadata().ok();
+        let meta = std::fs::metadata(e.path()).or_else(|_| e.metadata()).ok();
         entries.push(DirEntry {
             name: e.file_name().to_string_lossy().into_owned(),
             is_dir: meta.as_ref().is_some_and(|m| m.is_dir()),
@@ -1841,6 +1960,10 @@ pub fn start(mut config: ServerConfig) -> io::Result<ServerHandle> {
     allow_ctrl_c();
     #[cfg(unix)]
     allow_many_files();
+    #[cfg(not(windows))]
+    std::thread::spawn(|| {
+        shell_agent_paths();
+    });
     if config.rex_listen.is_empty()
         && let Ok(value) = std::env::var("NEX_REX_LISTEN")
     {

@@ -20,6 +20,7 @@ import { bindingsOf, commandsById, openSettings } from "../state/commands";
 import { dragTabLeave, dragTabOver, dropTab, grabTab, isDraggedTab, lifted, liftedTab, measureTabsBar, registerTabsBar, sessionShiftStyle, tabGrab, tabShiftStyle, type TabPlace } from "../state/tabDrag";
 import { setSetting, settings } from "../state/settings";
 import { newTabWithShell, shellChoices } from "../state/shell";
+import { startNewSession, startNewTab } from "../state/agentLaunch";
 import { openPalette, overlay, ownWindowControls, windowMaximized } from "../state/ui";
 import { color, colorTransition, duration, glassOn, IconButton, motion, selectedGlass, sidebarBevel, translucent, WindowControls, shortcutLabel, size, StatusDot, TabIconStack } from "../ui";
 import { tabActivity, tabTitle, tabTitleParts, tabTooltip } from "./titles";
@@ -322,7 +323,7 @@ function SessionGroup(props: { session: SessionInfo; index: number }) {
   const hovered = signal(false);
   const menu = () =>
     Menu.popup([
-      { label: "New Tab", onSelect: () => void A.newTab({ session: props.session.id }) },
+      { label: "New Tab", onSelect: () => startNewTab({ session: props.session.id }) },
       { label: "Rename Session…", onSelect: () => openPalette({ kind: "renameSession", session: props.session.id }) },
       { type: "separator" },
       { label: "Close Session", onSelect: () => requestCloseSession(props.session.id) },
@@ -342,7 +343,7 @@ function SessionGroup(props: { session: SessionInfo; index: number }) {
       >
         <Text class={`flex-1 line-clamp-1 text-[12px] ${current() ? "text-fg-secondary" : "text-fg-muted"}`}>{props.session.name}</Text>
         {hovered() ? (
-          <IconButton variant="pane" icon="plus" label="New Tab in Session" onPress={() => void A.newTab({ session: props.session.id })} />
+          <IconButton variant="pane" icon="plus" label="New Tab in Session" onPress={() => startNewTab({ session: props.session.id })} />
         ) : null}
       </View>
       {/* Without tabs it is as high as with its last tab dragged away. */}
@@ -456,7 +457,7 @@ export function SessionSidebar() {
             />
           ) : null}
           <View class="flex-row items-center" onContextMenu={shellChoices().length > 0 ? shellMenu : undefined}>
-            <IconButton variant="toolbar" testID="toolbar-new-tab" icon="plus" label={hint("tab.new")} onPress={() => void A.newTab()} />
+            <IconButton variant="toolbar" testID="toolbar-new-tab" icon="plus" label={hint("tab.new")} onPress={() => startNewTab()} />
             {shellChoices().length > 1 ? (
               <IconButton variant="menu" testID="toolbar-new-tab-shell" icon="chevronDown" label="New Tab with Shell" onPress={shellMenu} />
             ) : null}
@@ -498,7 +499,7 @@ export function SessionSidebar() {
       <View class="h-10 flex-row items-center px-2 gap-0.5">
         <IconButton variant="toolbar" icon="gear" testID="sidebar-settings" label={hint("app.settings")} onPress={() => openSettings()} />
         <View class="flex-1" />
-        <IconButton variant="toolbar" icon="stackPlus" testID="sidebar-new-session" label={hint("session.new")} onPress={() => void A.newSession()} />
+        <IconButton variant="toolbar" icon="stackPlus" testID="sidebar-new-session" label={hint("session.new")} onPress={() => startNewSession()} />
       </View>
       {settings().paneStyle === "compact" && shown() ? (
         <View

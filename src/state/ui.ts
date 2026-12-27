@@ -8,9 +8,14 @@ import { track } from "./analytics";
 
 export type Overlay =
   | { kind: "palette"; page?: PalettePage }
+  | { kind: "create"; target: CreateTarget; cwd: string | null }
   | { kind: "switcher" }
   | { kind: "activity" }
   | null;
+
+export type CreateTarget =
+  | { kind: "newSession"; name?: string }
+  | { kind: "newTab"; session: number; after: number | null };
 
 export type PalettePage =
   | { kind: "commands" }
@@ -30,6 +35,10 @@ export const overlay = signal<Overlay>(null);
 export function openPalette(page?: PalettePage) {
   if (!page) track("palette_open");
   overlay.set({ kind: "palette", page });
+}
+
+export function openCreate(target: CreateTarget, cwd: string | null) {
+  overlay.set({ kind: "create", target, cwd });
 }
 
 export function closeOverlay() {

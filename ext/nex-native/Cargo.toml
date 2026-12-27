@@ -7,6 +7,11 @@ description = "Rex NSH's native side: the connection to the Rex server and the t
 
 [workspace]
 
+[features]
+default = ["opencat-v8"]
+opencat-v8 = ["opencat-engine/js-v8"]
+opencat-quickjs = ["opencat-engine/js-quickjs"]
+
 [dependencies]
 nsh-core = "0.11.0"
 nsh-base = { version = "0.11.0", default-features = false }
@@ -17,6 +22,15 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 log = "0.4"
 flate2 = "1"
+base64 = "0.23"
+ratex-render = { version = "0.1.16", features = ["embed-fonts"] }
+ratex-parser = { version = "0.1.16", default-features = false }
+ratex-layout = { version = "0.1.16", default-features = false }
+ratex-types = "0.1.16"
+mermaid-rs-renderer = { version = "0.3.1", default-features = false, features = ["png"] }
+usvg = "0.47"
+resvg = "0.47"
+png = "0.17"
 url = "2"
 tar = { version = "0.4", default-features = false }
 rquickjs = { package = "quickjs-jit", version = "=0.15.3", features = ["macro"] }
@@ -25,5 +39,25 @@ rquickjs-jit = { package = "quickjs-jit-runtime", version = "=0.15.3", features 
 [target.'cfg(target_vendor = "apple")'.dependencies]
 libc = "0.2"
 
+[target.'cfg(target_os = "macos")'.dependencies]
+nsh-platform-macos = { version = "0.11.0", default-features = false }
+objc2 = "0.6"
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSView", "NSResponder", "NSWindow"] }
+objc2-quartz-core = { version = "0.3", default-features = false, features = ["std", "CALayer"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSObject", "NSTimer", "NSDate", "NSGeometry", "NSAutoreleasePool"] }
+opencat-engine = { path = "../../../opencat/crates/opencat-engine", default-features = false }
+opencat-core = { path = "../../../opencat/crates/opencat-core" }
+anyhow = "1"
+metal = "0.33.0"
+foreign-types = "0.5.0"
+core-graphics-types = "0.2.0"
+skia-safe = { version = "0.159.0", features = ["ganesh", "metal", "binary-cache"] }
+
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_System_Diagnostics_ToolHelp", "Win32_System_Threading", "Win32_UI_HiDpi", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging"] }
+
+[profile.dev]
+opt-level = 3
+
+[profile.dev.build-override]
+opt-level = 3

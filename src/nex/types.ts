@@ -100,6 +100,12 @@ export interface DirListing {
   entries: DirEntry[];
 }
 
+export interface AgentChoice {
+  id: string;
+  name: string;
+  command: string[];
+}
+
 export type PaneEvent =
   | { type: "bell"; pane: number }
   | { type: "notify"; pane: number; title: string | null; body: string }

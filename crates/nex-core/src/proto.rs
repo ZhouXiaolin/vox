@@ -16,14 +16,14 @@ use serde::{Deserialize, Serialize};
 use std::io::{self, Read, Write};
 
 /// Bumped on any incompatible change to the messages below.
-pub const PROTOCOL_VERSION: u32 = 8;
+pub const PROTOCOL_VERSION: u32 = 9;
 
 /// The protocols before this one, newest first. A server still speaks them
 /// to older apps, and an app to an older server still running its
-/// sessions: 7 has no [`Request::MoveTabToSession`], 6 no
+/// sessions: 8 has no [`Request::ListAgents`], 7 no
 /// [`ClientMsg::ResizeWithCell`], 5 no hidden panes, 4 no floating panes
 /// either.
-pub const LEGACY_PROTOCOLS: [u32; 4] = [7, 6, 5, 4];
+pub const LEGACY_PROTOCOLS: [u32; 5] = [8, 7, 6, 5, 4];
 
 /// The oldest protocol whose [`Model`] is this one: older ones read and
 /// write it through [`legacy`].
@@ -300,6 +300,13 @@ pub struct DirListing {
     pub entries: Vec<DirEntry>,
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AgentChoice {
+    pub id: String,
+    pub name: String,
+    pub command: Vec<String>,
+}
+
 /// Something a client asks the server to do. Every request is answered
 /// once with a [`Reply`]; none is retried by either side.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -389,6 +396,7 @@ pub enum Request {
     /// Moves a tab, its programs running on, to another session at `index`
     /// (`None`: the end). A session left without tabs stays (protocol 8).
     MoveTabToSession { tab: TabId, session: SessionId, index: Option<usize> },
+    ListAgents,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -400,6 +408,7 @@ pub enum Reply {
     Pane(PaneId),
     ServerInfo(ServerInfo),
     Dir(DirListing),
+    Agents(Vec<AgentChoice>),
 }
 
 /// What a terminal said besides its output.
