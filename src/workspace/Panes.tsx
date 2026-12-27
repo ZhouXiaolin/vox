@@ -611,6 +611,7 @@ export function PaneArea(props: { windowControls: boolean; leadingInset?: number
     const t = tab();
     return videoTab() != null && videoTab() === t?.id;
   });
+  const videoPage = computed(() => !!videoPanel()?.page && videoOpen());
   const videoShare = computed(() => videoPanel()?.share ?? 0);
   const videoZone = computed(() => videoPanel()?.zone ?? "Right");
   const VIDEO_MIN_THICK = 200;
@@ -736,7 +737,12 @@ export function PaneArea(props: { windowControls: boolean; leadingInset?: number
     const t = tab();
     const p = videoPanel();
     untracked(() => {
-      if (p && (!t || p.tab !== t.id)) closeVideoPanel();
+      if (!p) return;
+      if (p.opening) {
+        if (t && p.tab === t.id) updateVideoPanel({ opening: undefined });
+        return;
+      }
+      if (!t || p.tab !== t.id) closeVideoPanel();
     });
   });
 
@@ -769,7 +775,7 @@ export function PaneArea(props: { windowControls: boolean; leadingInset?: number
       }}
     >
       {currentSession() && !tab() ? <EmptySession windowControls={props.windowControls} titleBar={props.titleBar} /> : null}
-      {videoOpen() ? (
+      {videoOpen() && !videoPage() ? (
         <>
           <View
             testID="video-dock"
@@ -816,7 +822,16 @@ export function PaneArea(props: { windowControls: boolean; leadingInset?: number
           </View>
         </>
       ) : null}
-      <Each of={paneIds()} key={(id) => id}>
+      {videoPage() ? (
+        <View
+          testID="video-page"
+          class="absolute inset-0 overflow-hidden rounded-(--radius-pane) border border-pane-border"
+          style={{ backgroundColor: terminalTheme().background }}
+        >
+          <VideoPanel />
+        </View>
+      ) : null}
+      <Each of={videoPage() ? [] : paneIds()} key={(id) => id}>
         {(id) => {
           const r = () => rects().panes.find((p) => p.id === id());
           const z = () => tab()?.zoomed;
@@ -847,7 +862,7 @@ export function PaneArea(props: { windowControls: boolean; leadingInset?: number
           );
         }}
       </Each>
-      {tab()?.zoomed == null ? (
+      {!videoPage() && tab()?.zoomed == null ? (
         <Each of={rects().dividers} key={(d) => `${d.path.join(".")}:${d.index}`}>
           {(d) => (
             <Divider
@@ -861,7 +876,7 @@ export function PaneArea(props: { windowControls: boolean; leadingInset?: number
         </Each>
       ) : null}
       {/* Floating panes, above the split and its dividers, last on top. */}
-      <Each of={floats()} key={(f) => f.pane}>
+      <Each of={videoPage() ? [] : floats()} key={(f) => f.pane}>
         {(f) => {
           const b = () => f().bounds;
           return (

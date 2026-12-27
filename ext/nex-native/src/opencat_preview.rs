@@ -1,5 +1,6 @@
 use std::cell::RefCell;
 use std::ffi::c_void;
+use std::num::{NonZeroU16, NonZeroU32};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Once;
@@ -16,10 +17,12 @@ use objc2::{ClassType, DefinedClass, MainThreadMarker, MainThreadOnly, class, de
 use objc2_app_kit::NSView;
 use objc2_foundation::{NSAutoreleasePool, NSPoint, NSRect, NSSize, NSObject, NSObjectProtocol, NSTimer};
 use objc2_quartz_core::CALayer;
+use rodio::{DeviceSinkBuilder, MixerDeviceSink, Player, Source};
 use serde_json::json;
 
 use opencat_core::frame_ctx::duration_secs_to_frames;
 use opencat_engine::EnginePipeline;
+use opencat_engine::media::audio::build_audio_track_from_pipeline;
 use opencat_engine::media::MediaContext;
 use opencat_engine::pipeline::open_engine_pipeline;
 use core_graphics_types::geometry::CGSize;
@@ -36,7 +39,7 @@ use skia_safe::{ColorType, Surface};
 pub const NAME: &str = "nex.opencat.preview";
 
 const TICK_INTERVAL: f64 = 0.05;
-const PROGRESS_INTERVAL: f64 = 0.1;
+const PROGRESS_INTERVAL: f64 = 0.05;
 const MAX_PIXEL_RATIO: f64 = 2.0;
 const MEDIA_QUALITY: f32 = 0.5;
 const MIN_SIZE: f64 = 2.0;
@@ -242,6 +245,11 @@ pub(crate) enum FromEngine {
         time: f64,
         seq: u64,
     },
+    Audio {
+        samples: Vec<f32>,
+        sample_rate: u32,
+        channels: u16,
+    },
     End {
         seq: u64,
     },
@@ -378,6 +386,98 @@ impl EngineCtrl {
     }
 }
 
+struct PreviewAudioSource {
+    samples: Arc<Vec<f32>>,
+    sample_rate: NonZeroU32,
+    channels: NonZeroU16,
+    position: usize,
+}
+
+impl Iterator for PreviewAudioSource {
+    type Item = f32;
+
+    fn next(&mut self) -> Option<f32> {
+        let sample = self.samples.get(self.position).copied()?;
+        self.position += 1;
+        Some(sample)
+    }
+}
+
+impl Source for PreviewAudioSource {
+    fn current_span_len(&self) -> Option<usize> {
+        None
+    }
+
+    fn channels(&self) -> rodio::ChannelCount {
+        self.channels
+    }
+
+    fn sample_rate(&self) -> rodio::SampleRate {
+        self.sample_rate
+    }
+
+    fn total_duration(&self) -> Option<Duration> {
+        let per_second = (self.sample_rate.get() as f64) * (self.channels.get() as f64);
+        let left = (self.samples.len().saturating_sub(self.position)) as f64;
+        Some(Duration::from_secs_f64(left / per_second))
+    }
+}
+
+struct PreviewAudio {
+    _sink: MixerDeviceSink,
+    player: Player,
+    samples: Arc<Vec<f32>>,
+    sample_rate: u32,
+    channels: u16,
+}
+
+impl PreviewAudio {
+    fn open(samples: Vec<f32>, sample_rate: u32, channels: u16) -> Option<Self> {
+        if samples.is_empty() {
+            return None;
+        }
+        let sink = match DeviceSinkBuilder::open_default_sink() {
+            Ok(sink) => sink,
+            Err(e) => {
+                error!("nex.opencat.preview: the audio output device could not be opened: {e}");
+                return None;
+            }
+        };
+        let player = Player::connect_new(sink.mixer());
+        Some(Self {
+            _sink: sink,
+            player,
+            samples: Arc::new(samples),
+            sample_rate,
+            channels,
+        })
+    }
+
+    fn play_from(&mut self, time: f64, playing: bool) {
+        self.player.stop();
+        let start = ((time.max(0.0) * self.sample_rate as f64) as usize * self.channels as usize).min(self.samples.len());
+        if start >= self.samples.len() {
+            return;
+        }
+        let (Some(sample_rate), Some(channels)) = (NonZeroU32::new(self.sample_rate), NonZeroU16::new(self.channels)) else {
+            return;
+        };
+        self.player.append(PreviewAudioSource {
+            samples: self.samples.clone(),
+            sample_rate,
+            channels,
+            position: start,
+        });
+        if playing {
+            self.player.play();
+        }
+    }
+
+    fn pause(&mut self) {
+        self.player.pause();
+    }
+}
+
 struct Session {
     to_engine: mpsc::Sender<Command>,
     from_engine: mpsc::Receiver<FromEngine>,
@@ -406,6 +506,8 @@ struct State {
     paused: bool,
     last_reload: Option<u64>,
     session: Option<Session>,
+    audio: Option<PreviewAudio>,
+    has_audio: bool,
     pending_seek: Option<f64>,
     dropped: bool,
     seq: u64,
@@ -469,6 +571,8 @@ impl OpencatPreview {
             paused: false,
             last_reload: None,
             session: None,
+            audio: None,
+            has_audio: false,
             pending_seek: None,
             dropped: false,
             seq: 0,
@@ -502,9 +606,11 @@ impl NativeComponent for OpencatPreview {
                 s.paused = value.and_then(|v| v.as_bool()).unwrap_or(false);
                 if s.paused {
                     send_cmd(&mut s, ToEngine::Pause);
+                    audio_pause(&mut s);
                 } else {
                     let frame = s.session.as_ref().map_or(0, |session| if session.ended { 0 } else { session.frame });
                     send_cmd(&mut s, ToEngine::Play { frame });
+                    audio_play(&mut s);
                 }
             }
             "reload" => {
@@ -534,10 +640,12 @@ impl NativeComponent for OpencatPreview {
                 s.paused = false;
                 let frame = s.session.as_ref().map_or(0, |session| if session.ended { 0 } else { session.frame });
                 send_cmd(&mut s, ToEngine::Play { frame });
+                audio_play(&mut s);
             }
             "pause" => {
                 s.paused = true;
                 send_cmd(&mut s, ToEngine::Pause);
+                audio_pause(&mut s);
             }
             "reload" => {
                 if s.source.is_some() {
@@ -602,6 +710,10 @@ fn discard(s: &mut State) {
         session.cancel.store(true, Ordering::Relaxed);
         let _ = session.to_engine.send(Command { seq: 0, kind: ToEngine::Shutdown });
     }
+    if let Some(audio) = s.audio.take() {
+        audio.player.stop();
+    }
+    s.has_audio = false;
     if let Some(t) = s.timer.take() {
         t.invalidate();
     }
@@ -615,6 +727,32 @@ fn send_cmd(s: &mut State, kind: ToEngine) {
     s.seq += 1;
     if let Some(session) = s.session.as_ref() {
         let _ = session.to_engine.send(Command { seq: s.seq, kind });
+    }
+}
+
+fn session_time(s: &State) -> f64 {
+    let Some(session) = s.session.as_ref() else { return 0.0 };
+    let fps = session.fps.max(1) as f64;
+    let frame = if session.ended { 0 } else { session.frame };
+    ((frame as f64) / fps).min(session.duration.max(0.0))
+}
+
+fn audio_play(s: &mut State) {
+    let time = session_time(s);
+    if let Some(audio) = &mut s.audio {
+        audio.play_from(time, true);
+    }
+}
+
+fn audio_pause(s: &mut State) {
+    if let Some(audio) = &mut s.audio {
+        audio.pause();
+    }
+}
+
+fn audio_seek(s: &mut State, time: f64) {
+    if let Some(audio) = &mut s.audio {
+        audio.play_from(time, !s.paused);
     }
 }
 
@@ -715,6 +853,18 @@ fn drain(s: &mut State) {
                 }
                 update_geometry(s);
             }
+            FromEngine::Audio {
+                samples,
+                sample_rate,
+                channels,
+            } => {
+                s.has_audio = true;
+                s.audio = PreviewAudio::open(samples, sample_rate, channels);
+                let ready = s.session.as_ref().map_or(false, |session| session.ready);
+                if s.audio.is_some() && ready && !s.paused {
+                    audio_play(s);
+                }
+            }
             FromEngine::Ready {
                 duration,
                 fps,
@@ -725,13 +875,15 @@ fn drain(s: &mut State) {
                 if let Some(session) = s.session.as_mut() {
                     session.ready = true;
                 }
-                s.cx.emit("ready", json!({ "duration": duration, "fps": fps, "width": width, "height": height }));
+                let has_audio = s.has_audio;
+                s.cx.emit("ready", json!({ "duration": duration, "fps": fps, "width": width, "height": height, "audio": has_audio }));
                 if seq >= s.seq {
                     emit_progress(s, 0.0, true);
                 }
                 if !s.paused {
                     let frame = s.session.as_ref().map_or(0, |session| session.frame);
                     send_cmd(s, ToEngine::Play { frame });
+                    audio_play(s);
                 }
             }
             FromEngine::Frame { index, time, seq } => {
@@ -750,6 +902,7 @@ fn drain(s: &mut State) {
                 if let Some(session) = s.session.as_mut() {
                     session.ended = true;
                 }
+                audio_pause(s);
                 s.cx.emit("end", json!({}));
             }
             FromEngine::Error { message } => {
@@ -835,7 +988,9 @@ fn seek(s: &mut State, time: f64) {
     }
     send_cmd(s, ToEngine::Seek { frame });
     let duration = s.session.as_ref().map_or(0.0, |session| session.duration);
-    emit_progress(s, (frame as f64 / fps).min(duration), true);
+    let at = (frame as f64 / fps).min(duration);
+    audio_seek(s, at);
+    emit_progress(s, at, true);
 }
 
 fn emit_progress(s: &mut State, time: f64, force: bool) {
@@ -915,6 +1070,21 @@ pub(crate) fn engine_main(source: PathBuf, cmd_tx: mpsc::Sender<FromEngine>, cmd
         fps,
         total,
     });
+    if !cancel.load(Ordering::Relaxed) {
+        match build_audio_track_from_pipeline(&pipeline) {
+            Ok(Some(track)) => {
+                let _ = cmd_tx.send(FromEngine::Audio {
+                    samples: track.samples,
+                    sample_rate: track.sample_rate,
+                    channels: track.channels,
+                });
+            }
+            Ok(None) => {},
+            Err(e) => {
+                error!("nex.opencat.preview: the audio mix could not be built: {e:#}");
+            }
+        }
+    }
     let mut session = EngineSession {
         pipeline,
         media_ctx,
@@ -947,49 +1117,53 @@ pub(crate) fn engine_main(source: PathBuf, cmd_tx: mpsc::Sender<FromEngine>, cmd
         if cancel.load(Ordering::Relaxed) {
             break;
         }
-        if ctrl.playing {
-            loop {
-                let elapsed = ctrl.anchor.elapsed().as_secs_f64() * ctrl.fps64;
-                let now = ctrl.anchor_frame as f64 + elapsed;
-                if now >= ctrl.total_f {
-                    ctrl.frame = ctrl.total - 1;
-                    ctrl.ended = true;
-                    ctrl.playing = false;
-                    ctrl.dirty = true;
-                    let _ = cmd_tx.send(FromEngine::End { seq: last_seq });
-                    break;
-                }
-                let want = now.floor() as u32;
-                if want != ctrl.frame || ctrl.dirty {
-                    ctrl.frame = want;
-                    break;
-                }
-                let remain = (want as f64 + 1.0 - ctrl.anchor_frame as f64) / ctrl.fps64 - elapsed;
-                let timeout = Duration::from_secs_f64(remain.max(0.0));
-                match cmd_rx.recv_timeout(timeout) {
-                    Ok(Command { seq, kind }) => {
-                        last_seq = seq;
-                        if ctrl.apply(kind) {
-                            break 'engine;
-                        }
-                        if !ctrl.playing {
-                            break;
-                        }
-                    }
-                    Err(mpsc::RecvTimeoutError::Timeout) => break,
-                    Err(mpsc::RecvTimeoutError::Disconnected) => break 'engine,
-                }
-            }
-        }
+        let mut shutdown = false;
+        let mut merged_seek: Option<u32> = None;
         loop {
             match cmd_rx.try_recv() {
                 Ok(Command { seq, kind }) => {
                     last_seq = seq;
-                    if ctrl.apply(kind) {
-                        break 'engine;
+                    match kind {
+                        ToEngine::Seek { frame } => merged_seek = Some(frame),
+                        ToEngine::Shutdown => {
+                            shutdown = true;
+                            break;
+                        }
+                        other => {
+                            if ctrl.apply(other) {
+                                shutdown = true;
+                                break;
+                            }
+                        }
                     }
                 }
-                Err(_) => break,
+                Err(mpsc::TryRecvError::Empty) => break,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    shutdown = true;
+                    break;
+                }
+            }
+        }
+        if shutdown {
+            break;
+        }
+        if let Some(frame) = merged_seek {
+            ctrl.apply(ToEngine::Seek { frame });
+        }
+        if ctrl.playing {
+            let elapsed = ctrl.anchor.elapsed().as_secs_f64() * ctrl.fps64;
+            let now = ctrl.anchor_frame as f64 + elapsed;
+            if now >= ctrl.total_f {
+                ctrl.frame = ctrl.total - 1;
+                ctrl.ended = true;
+                ctrl.playing = false;
+                ctrl.dirty = true;
+                let _ = cmd_tx.send(FromEngine::End { seq: last_seq });
+            } else {
+                let want = now.floor() as u32;
+                if want != ctrl.frame {
+                    ctrl.frame = want;
+                }
             }
         }
         if ctrl.dirty || rendered != Some(ctrl.frame) {
@@ -1032,16 +1206,51 @@ pub(crate) fn engine_main(source: PathBuf, cmd_tx: mpsc::Sender<FromEngine>, cmd
                 }
             }
         }
-        if !ctrl.playing {
-            match cmd_rx.recv() {
-                Ok(Command { seq, kind }) => {
-                    last_seq = seq;
-                    if ctrl.apply(kind) {
-                        break 'engine;
+        if ctrl.playing {
+            let elapsed = ctrl.anchor.elapsed().as_secs_f64() * ctrl.fps64;
+            let now = ctrl.anchor_frame as f64 + elapsed;
+            if now < ctrl.total_f {
+                let want = now.floor() as u32;
+                let remain = (want as f64 + 1.0 - ctrl.anchor_frame as f64) / ctrl.fps64 - elapsed;
+                if remain > 0.0 {
+                    match cmd_rx.recv_timeout(Duration::from_secs_f64(remain)) {
+                        Ok(Command { seq, kind }) => {
+                            last_seq = seq;
+                            match kind {
+                                ToEngine::Seek { frame } => {
+                                    ctrl.apply(ToEngine::Seek { frame });
+                                }
+                                ToEngine::Shutdown => break,
+                                other => {
+                                    if ctrl.apply(other) {
+                                        break;
+                                    }
+                                }
+                            }
+                            continue 'engine;
+                        }
+                        Err(mpsc::RecvTimeoutError::Timeout) => continue 'engine,
+                        Err(mpsc::RecvTimeoutError::Disconnected) => break,
                     }
                 }
-                Err(_) => break,
             }
+        }
+        match cmd_rx.recv() {
+            Ok(Command { seq, kind }) => {
+                last_seq = seq;
+                match kind {
+                    ToEngine::Seek { frame } => {
+                        ctrl.apply(ToEngine::Seek { frame });
+                    }
+                    ToEngine::Shutdown => break,
+                    other => {
+                        if ctrl.apply(other) {
+                            break;
+                        }
+                    }
+                }
+            }
+            Err(_) => break,
         }
     }
     drop(session);

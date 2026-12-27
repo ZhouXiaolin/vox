@@ -1,13 +1,12 @@
 import { computed, createAnimatedValue, effect, nativeComponent, reduceMotion, signal, Text, View, Video, type NativeComponentRef, type VideoRef } from "nsh";
 import { FileDialog } from "nsh/desktop";
-import { Button, IconButton, Slider, WindowControls } from "../ui";
+import { Button, IconButton, WindowControls } from "../ui";
 import { windowMaximized } from "../state/ui";
-import { closeVideoPanel, exportVideoPanel, refreshVideoPanel, updateVideoPanel, videoPanel, videoSrc } from "../state/video";
+import { closeVideoPage, exportVideoPanel, refreshVideoPanel, updateVideoPanel, videoPanel, videoSrc } from "../state/video";
 import { runPluginAction } from "../state/plugins";
 import { focusedPaneId, paneInfo } from "../nex/client";
 import { settings } from "../state/settings";
-
-const FOOTER = 48;
+import { Timeline } from "./Timeline";
 
 interface PreviewProps {
   source: string;
@@ -16,7 +15,7 @@ interface PreviewProps {
 }
 
 interface PreviewEvents {
-  ready: { duration: number; fps: number; width: number; height: number };
+  ready: { duration: number; fps: number; width: number; height: number; audio: boolean };
   progress: { time: number; frame: number; duration: number };
   end: Record<string, never>;
   error: { message: string };
@@ -79,7 +78,6 @@ export function VideoPanel(props: {
 }) {
   const video = signal<VideoRef | null>(null);
   const preview = signal<NativeComponentRef | null>(null);
-  const sliderW = signal(200);
   const at = () => videoPanel();
   const blank = () => at()?.kind === "blank";
   const src = () => {
@@ -92,6 +90,10 @@ export function VideoPanel(props: {
   const videoPath = computed(() => src());
   const useVideo = computed(() => !useNative() && videoPath() != null);
   const duration = () => Math.max(0.0001, at()?.duration ?? 0);
+  const panelTitle = () => {
+    const s = at();
+    return s ? s.name || s.title || "" : "";
+  };
   const exporting = () => !!at()?.exporting || at()?.exportId != null;
   const isExporting = computed(() => exporting());
   const canExport = () => {
@@ -100,9 +102,20 @@ export function VideoPanel(props: {
     if (s.kind === "render") return !!(s.exportArgv && s.exportArgv.length > 0);
     return true;
   };
-  const stepSize = () => {
-    const f = at()?.fps;
-    return f && f > 0 ? 1 / f : 0.05;
+  const resetPreview = () => {
+    const s = at();
+    if (!s || s.kind === "blank" || s.status === "rendering") return;
+    if (s.native || s.kind === "render") {
+      refreshVideoPanel();
+      return;
+    }
+    video()?.seek(0);
+    updateVideoPanel({ currentTime: 0 });
+  };
+  const seekTo = (t: number) => {
+    if (at()?.native) preview()?.command("seek", { time: t });
+    else video()?.seek(t);
+    updateVideoPanel({ currentTime: t });
   };
   const elapsed = signal(0);
   effect(() => {
@@ -135,11 +148,12 @@ export function VideoPanel(props: {
         }
       >
         {props.windowControls ? <WindowControls class="self-start ml-1" maximized={windowMaximized()} height={32} /> : null}
-        <Text class="text-[11px] text-fg-muted">{at()?.title ?? ""}</Text>
+        <Text class="text-[11px] text-fg-muted line-clamp-1 shrink">{panelTitle()}</Text>
         <View class="flex-1" />
-        <IconButton variant="pane" icon="refresh" label="Refresh" testID="video-refresh" disabled={blank() || at()?.status === "rendering"} onPress={() => refreshVideoPanel()} />
+        <IconButton variant="pane" icon="folder" label="Import" testID="video-import" onPress={() => void chooseProject()} />
+        <IconButton variant="pane" icon="resetKey" label="Reset" testID="video-reset" disabled={blank() || at()?.status === "rendering"} onPress={resetPreview} />
         <IconButton variant="pane" icon="download" label="Export" testID="video-export" disabled={!canExport()} onPress={() => void exportVideoPanel()} />
-        <IconButton variant="pane" icon="close" label="Close" testID="video-close" onPress={() => closeVideoPanel()} />
+        <IconButton variant="pane" icon="close" label="Close" testID="video-close" onPress={closeVideoPage} />
       </View>
       <View class="flex-1 overflow-hidden" style={{ backgroundColor: "#000000" }}>
         {useNative() ? (
@@ -151,12 +165,12 @@ export function VideoPanel(props: {
               source={at()?.source ?? ""}
               reload={at()?.reloadAt ?? 0}
               paused={!!at()?.paused}
-              onReady={(e) => updateVideoPanel({ status: "ready", duration: e.duration, fps: e.fps, currentTime: 0 })}
+              onReady={(e) => updateVideoPanel({ status: "ready", duration: e.duration, fps: e.fps, currentTime: 0, hasAudio: !!e.audio })}
               onProgress={(e) => updateVideoPanel({ currentTime: e.time })}
               onEnd={() => updateVideoPanel({ paused: true })}
               onError={(e) => updateVideoPanel({ status: "error", error: e.message })}
             />
-            {status() === "rendering" ? <BusyOverlay text={"Loading " + (at()?.title ?? "") + "…"} elapsed={elapsed()} /> : null}
+            {status() === "rendering" ? <BusyOverlay text={"Loading " + panelTitle() + "…"} elapsed={elapsed()} /> : null}
             {status() === "error" ? <ErrorOverlay text={at()?.error || ""} /> : null}
           </View>
         ) : useVideo() ? (
@@ -177,7 +191,7 @@ export function VideoPanel(props: {
             <Button label="Open Project…" variant="secondary" size="sm" testID="video-open-project" onPress={() => void chooseProject()} />
           </View>
         ) : status() === "rendering" ? (
-          <BusyOverlay text={"Rendering " + (at()?.title ?? "") + "…"} elapsed={elapsed()} />
+          <BusyOverlay text={"Rendering " + panelTitle() + "…"} elapsed={elapsed()} />
         ) : (
           <ErrorOverlay text={at()?.error || ""} />
         )}
@@ -189,40 +203,18 @@ export function VideoPanel(props: {
         </View>
       ) : null}
       {isEmpty() ? null : (
-      <View class="flex-row items-center gap-2 px-3" style={{ height: FOOTER }}>
-        <IconButton
-          variant="pane"
-          icon={at()?.paused ? "play" : "pause"}
-          label={at()?.paused ? "Play" : "Pause"}
-          testID="video-play"
+        <Timeline
+          time={at()?.currentTime ?? 0}
+          duration={duration()}
+          fps={at()?.fps}
+          paused={!!at()?.paused}
+          hasAudio={!!at()?.hasAudio}
+          title={panelTitle()}
           disabled={at()?.status !== "ready"}
-          onPress={() => updateVideoPanel({ paused: !at()?.paused })}
+          onTogglePlay={() => updateVideoPanel({ paused: !at()?.paused })}
+          onScrub={seekTo}
+          onScrubEnd={seekTo}
         />
-        <Text class="text-[11px] text-fg-muted">
-          {clock(at()?.currentTime ?? 0)} / {clock(duration())}
-        </Text>
-        <View class="flex-1 flex-col justify-center" onLayout={(e) => sliderW.set(Math.max(1, e.bounds.size.width))}>
-          <Slider
-            value={Math.min(at()?.currentTime ?? 0, duration())}
-            min={0}
-            max={duration()}
-            step={stepSize()}
-            label="Timeline"
-            width={sliderW()}
-            testID="video-timeline"
-            onChange={(v) => {
-              if (at()?.native) preview()?.command("seek", { time: v });
-              else video()?.seek(v);
-              updateVideoPanel({ currentTime: v });
-            }}
-          />
-          <View class="flex-row justify-between" style={{ height: 4 }}>
-            {[0, 1, 2, 3, 4].map((i) => (
-              <View style={{ width: 1, height: 4, backgroundColor: "#00000029" }} />
-            ))}
-          </View>
-        </View>
-      </View>
       )}
     </View>
   );

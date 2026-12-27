@@ -1,7 +1,8 @@
 import { platform, signal } from "nsh";
 import { FileDialog } from "nsh/desktop";
 import { Nex } from "nex-native";
-import { currentTab } from "../nex/client";
+import { currentSession, currentTab } from "../nex/client";
+import { closeTab, renameTab } from "../nex/actions";
 import { showToast } from "./toasts";
 
 export interface VideoPlan {
@@ -21,6 +22,8 @@ export type VideoDockZone = "Left" | "Right" | "Up" | "Down";
 export interface VideoState extends VideoPlan {
   // The tab the panel was opened in: it lives with that tab.
   tab: number;
+  page?: boolean;
+  opening?: boolean;
   native?: boolean;
   reloadAt?: number;
   zone: VideoDockZone;
@@ -34,6 +37,7 @@ export interface VideoState extends VideoPlan {
   currentTime: number;
   duration: number;
   fps?: number;
+  hasAudio?: boolean;
 }
 
 export const videoPanel = signal<VideoState | null>(null);
@@ -46,14 +50,7 @@ function announceClosed(state: VideoState | null) {
   if (state?.out) Nex.pluginEvent("video.panel_closed", {}, { out: state.out });
 }
 
-// Opens the panel in the tab the call named (the current tab when none
-// came with it). A panel already open is reused: it keeps its place and
-// restarts on the new plan. Nothing here touches a terminal: the panel is
-// the app's own, and closing it leaves no pane behind.
-export function openVideoPanel(args: any) {
-  const asked = Number(args?.window_id);
-  const tabId = Number.isFinite(asked) ? asked : currentTab()?.id;
-  if (tabId == null || !Number.isFinite(tabId)) return;
+export async function openVideoPanel(args: any) {
   const plan: VideoPlan = {
     kind: args.kind === "video" ? "video" : args.kind === "blank" ? "blank" : "render",
     title: String(args.title ?? ""),
@@ -75,22 +72,50 @@ export function openVideoPanel(args: any) {
     return;
   }
   const existing = videoPanel();
-  announceClosed(existing);
-  const state: VideoState = {
+  const current = currentTab()?.id ?? null;
+  if (existing && current != null && existing.tab === current) {
+    announceClosed(existing);
+    videoPanel.set({
+      ...plan,
+      tab: current,
+      page: true,
+      native,
+      zone: existing.zone,
+      share: existing.share,
+      reloadAt: (existing.reloadAt ?? 0) + 1,
+      status: plan.kind === "render" ? "rendering" : "ready",
+      paused: false,
+      currentTime: 0,
+      duration: 0,
+    });
+    startPlanRender(plan, native);
+    return;
+  }
+  if (existing) announceClosed(existing);
+  const session = currentSession()?.id;
+  if (session == null) return;
+  const reply = (await Nex.request({ NewTab: { session, cwd: null, after: current, command: null } })) as { Tab?: [number, number] };
+  const tabId = reply?.Tab?.[0];
+  if (tabId == null) return;
+  await renameTab(tabId, plan.name || plan.title || "OpenCat");
+  videoPanel.set({
     ...plan,
     tab: tabId,
+    page: true,
+    opening: true,
     native,
     zone: existing?.zone ?? "Right",
     share: existing?.share ?? 0.42,
-    // A panel already open restarts on the new plan: the native preview
-    // watches this number to begin opening again.
-    reloadAt: (existing?.reloadAt ?? 0) + 1,
+    reloadAt: 1,
     status: plan.kind === "render" ? "rendering" : "ready",
     paused: false,
     currentTime: 0,
     duration: 0,
-  };
-  videoPanel.set(state);
+  });
+  startPlanRender(plan, native);
+}
+
+function startPlanRender(plan: VideoPlan, native: boolean) {
   if (plan.kind === "render" && plan.argv && !native) {
     const execId = startRender(plan);
     updateVideoPanel({ execId });
@@ -102,6 +127,14 @@ export function closeVideoPanel() {
   if (s == null) return;
   announceClosed(s);
   videoPanel.set(null);
+}
+
+export function closeVideoPage() {
+  const s = videoPanel();
+  if (s == null) return;
+  const { page, tab } = s;
+  closeVideoPanel();
+  if (page && tab != null) void closeTab(tab);
 }
 
 function startRender(plan: VideoPlan): number {

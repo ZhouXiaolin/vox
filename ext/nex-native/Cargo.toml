@@ -47,6 +47,7 @@ objc2-quartz-core = { version = "0.3", default-features = false, features = ["st
 objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSObject", "NSTimer", "NSDate", "NSGeometry", "NSAutoreleasePool"] }
 opencat-engine = { path = "../../../opencat/crates/opencat-engine", default-features = false }
 opencat-core = { path = "../../../opencat/crates/opencat-core" }
+rodio = { version = "0.23.0", default-features = false, features = ["playback"] }
 anyhow = "1"
 metal = "0.33.0"
 foreign-types = "0.5.0"
